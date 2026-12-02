@@ -11,8 +11,6 @@ RUN uv build --no-cache --wheel --out-dir dist
 
 # Final stage
 FROM ghcr.io/astral-sh/uv:python3.14-alpine@sha256:3e4ac99e17e410399eeb230114c40ce8746a0cf5895e22f3623a76063398baff
-# Drops emSign ECC Root CA - G3 (ca-certificates 20261020); remove once the base image has it.
-RUN apk upgrade --no-cache ca-certificates ca-certificates-bundle
 ENV DATABASE_DIR=/usr/local/var/db
 COPY --from=build /app/dist/*.whl /tmp/
 RUN uv pip install --system --no-cache /tmp/*.whl && rm /tmp/*.whl
