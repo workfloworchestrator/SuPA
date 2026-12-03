@@ -17,6 +17,11 @@ and base-image updates are not listed, except for security fixes.
   Requests that arrive during a refresh share one more run. The chart has a `refresh` section.
 - `document_reissue_interval` (default 24 h) and `document_lifetime` (default 7 days) settings.
 - `/topology` and `/discovery` send `Last-Modified` and answer `304` to `If-Modified-Since`.
+- DDS provider function, off by default (`dds_provider_enabled`): the new `DiscoveryProvider` gRPC service
+  (`discovery.proto`) lets PolyNSI fetch the stored documents and manage DDS subscriptions, kept in the new
+  `dds_subscription` table. When the refresh job stores a new version of a document, SuPA has PolyNSI notify
+  every subscription, so that nsi-dds does not have to poll. A refused notification deletes the subscription;
+  an unreachable PolyNSI is retried after 5 s, 30 s and 2 min.
 - `topology_refresh_max_age` setting (default 180 s) for the health check.
 - `supa serve` exits with an error for settings that break the refresh: an interval below 1 s, a
   `document_lifetime` that is not above `document_reissue_interval`, and with `healthcheck_with_topology` a

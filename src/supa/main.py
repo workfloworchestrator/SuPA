@@ -224,6 +224,12 @@ def cli() -> None:
     help="Port that the document server listens on.",
 )
 @click.option(
+    "--dds-provider-enabled",
+    default=settings.dds_provider_enabled,
+    is_flag=True,
+    help="Serve the discovery gRPC calls of PolyNSI and notify DDS subscribers of changed documents.",
+)
+@click.option(
     "--refresh-server-enabled",
     default=settings.refresh_server_enabled,
     is_flag=True,
@@ -404,6 +410,7 @@ def serve(
     grpc_client_insecure_port: str,
     document_server_host: str,
     document_server_port: int,
+    dds_provider_enabled: bool,
     refresh_server_enabled: bool,
     refresh_server_host: str,
     refresh_server_port: int,
@@ -449,6 +456,7 @@ def serve(
     settings.grpc_client_insecure_port = grpc_client_insecure_port
     settings.document_server_host = document_server_host
     settings.document_server_port = document_server_port
+    settings.dds_provider_enabled = dds_provider_enabled
     settings.refresh_server_enabled = refresh_server_enabled
     settings.refresh_server_host = refresh_server_host
     settings.refresh_server_port = refresh_server_port
@@ -514,8 +522,10 @@ def serve(
 
     # Safe to import, now that `init_app()` has been called
     from supa.connection.provider.server import ConnectionProviderService
+    from supa.documents.provider import register_discovery_provider
 
     connection_provider_pb2_grpc.add_ConnectionProviderServicer_to_server(ConnectionProviderService(), grpc_server)
+    register_discovery_provider(grpc_server)
     grpc_server.add_insecure_port(f"{settings.grpc_server_insecure_host}:{settings.grpc_server_insecure_port}")
 
     if settings.refresh_server_enabled:

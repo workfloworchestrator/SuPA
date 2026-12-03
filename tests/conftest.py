@@ -131,7 +131,7 @@ def scheduler(mocked_scheduler: MagicMock) -> Generator[MagicMock, None, None]:
 
     Read ``scheduler.add_job.call_args_list`` to see what was scheduled. ``tests/functional`` uses the real one.
     """
-    mocked_scheduler.reset_mock()
+    mocked_scheduler.reset_mock(side_effect=True)  # the mock lives for the session: a test's side effect must not leak
     mocked_scheduler.get_job.return_value = None
     with patch("supa.scheduler", mocked_scheduler):
         yield mocked_scheduler

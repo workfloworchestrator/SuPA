@@ -142,6 +142,36 @@ new versions of both documents (`documents/store.py:update_document`).
   It answers 202 and calls `request_refresh`, never the NRM. Its body is optional, capped at 4 KB and used for
   the log only. Created in `serve`, because `supa.documents` reads settings at import, before CLI options apply.
 
+### DDS provider
+
+With `dds_provider_enabled` (default off) SuPA is a provider-only DDS peer: nsi-dds subscribes to it and gets a
+notification when a document changes, so it need not poll. PolyNSI is stateless and only carries the HTTP side.
+`discovery.proto` has two services and its copy in PolyNSI must stay byte-identical.
+
+- `DiscoveryProvider` (`documents/provider.py`, implemented by SuPA, registered next to `ConnectionProvider`
+  only when the setting is on, otherwise gRPC answers `UNIMPLEMENTED` itself): `GetDocument` reads the `document`
+  table, never the NRM; the subscription RPCs use `dds_subscription`. `ListSubscriptions` must filter by
+  requester: nsi-dds deletes every other id in the list. `documents/message.py` converts rows to proto messages.
+- `DiscoveryRequester.Notify` (`job/notify.py`, implemented by PolyNSI): one `NotifyDdsJob` per subscription, so a
+  slow DDS holds up neither the others nor the refresh run. `notify_subscribers` is called by the refresh job
+  after the commit, for the documents whose version changed (reissues included), event `UPDATED`.
+  `AddSubscription` schedules all documents as `NEW` after `INITIAL_NOTIFY_DELAY` (5 s): nsi-dds stores the
+  subscription only after it parsed the answer and answers an earlier notification with `404`.
+- The job reads the stored documents when it runs, so a retry sends the newest version. A status other than 202
+  (0 = no HTTP answer) deletes the subscription; nsi-dds subscribes again within its audit. A gRPC error keeps
+  it and retries after `RETRY_DELAYS`; when the last retry fails the subscription is deleted too, because a later
+  notification carries only what changed then and the DDS would miss the lost documents until the next reissue.
+  The jobs run on their own `notify` executor (`Job.executor`, 4 workers), so a PolyNSI that does not answer
+  cannot take the workers of the connection jobs. The job logs its own failures: the
+  scheduler's error listener cannot describe a plain exception. A pending job is lost at a restart; `recover`
+  sends all documents again to subscriptions of the last `INITIAL_NOTIFY_DELAY` + `RETRY_DELAYS` seconds, older
+  ones are notified of the restart by the discovery version that SuPA stores at startup.
+- `notify_subscribers` skips a subscription younger than `INITIAL_NOTIFY_DELAY`: nsi-dds may not have stored it
+  yet (`404` would delete it), and its first notification reads the stored documents when it runs.
+- A document without id, nsa, type, version or expiry is left out: nsi-dds answers `500` to the whole
+  notification for it.
+- Logs: never bind a field called `event` to a structlog logger, it is the message key and overwrites it.
+
 ## Versioning
 
 The version is the git tag; never edit it. `pyproject.toml` is `dynamic = ["version"]` with

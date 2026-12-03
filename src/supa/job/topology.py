@@ -30,6 +30,7 @@ from supa.db.model import Topology
 from supa.documents.discovery import build_discovery
 from supa.documents.store import NSA, TOPOLOGY, DocumentUpdate, update_document
 from supa.documents.topology import StpChanges, build_topology, sync_stps
+from supa.job.notify import notify_subscribers
 from supa.job.shared import Job, NsiException
 from supa.util.timestamp import current_timestamp
 
@@ -155,6 +156,7 @@ class TopologyRefreshJob(Job):
             log.exception("topology refresh failed", error=str(exception))
             return
         state.last_success = current_timestamp()
+        notify_subscribers(result.updates)  # after the commit: the notification jobs read the stored documents
         log.info(
             "topology refresh",
             stps=result.stp_count,
