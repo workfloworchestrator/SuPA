@@ -31,6 +31,12 @@ support for SOAP was only every fully implemented for
 With the programming language barrier lifted
 we hope to increase the adoption of the NSI protocol.
 
+Besides the CS, SuPA publishes the NSI discovery and topology documents of its network.
+It builds them from the NRM, stores them and serves them over HTTP,
+so that a Document Distribution Service (DDS) can collect them.
+Optionally SuPA, through PolyNSI, notifies a subscribed DDS when a document changes,
+so that the DDS does not have to poll.
+
 Documentation
 -------------
 

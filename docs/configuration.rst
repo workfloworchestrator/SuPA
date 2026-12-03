@@ -19,6 +19,7 @@ that is why parts of configuration of the uPA are applied to PolyNSI instead of 
 Please refer to the `PolyNSI configuration documentation <https://github.com/workfloworchestrator/PolyNSI/tree/documentation#configuration>`_
 for more details.
 Note that the discovery and topology documents are directly served by SuPA bypassing PolyNSI.
+Only the DDS subscriptions and notifications pass through PolyNSI, see `DDS provider`_.
 
 SuPA currently does not have TLS support,
 but PolyNSI does.
