@@ -7,8 +7,34 @@ and base-image updates are not listed, except for security fixes.
 
 ## [Unreleased]
 
+### Added
+
+- A job reads the STPs from the NRM at startup and every `topology_refresh_interval` seconds (default 60),
+  updates the `topology` table and stores the topology and discovery documents in the new `document`
+  table. Reservations no longer depend on someone fetching `/topology`.
+- Optional `POST /refresh` on a separate server (`refresh_server_enabled`, `refresh_server_host`,
+  `refresh_server_port`, `refresh_token`), so that the NRM can make a changed STP visible at once.
+  Requests that arrive during a refresh share one more run. The chart has a `refresh` section.
+- `document_reissue_interval` (default 24 h) and `document_lifetime` (default 7 days) settings.
+- `/topology` and `/discovery` send `Last-Modified` and answer `304` to `If-Modified-Since`.
+- `topology_refresh_max_age` setting (default 180 s) for the health check.
+- `supa serve` exits with an error for settings that break the refresh: an interval below 1 s, a
+  `document_lifetime` that is not above `document_reissue_interval`, and with `healthcheck_with_topology` a
+  `topology_refresh_max_age` that is not above the interval.
+
 ### Changed
 
+- The `version` of the topology and discovery documents is the time of their last change, not the time of
+  the request, and the expiry follows the version. An unchanged document gets a new version once per
+  `document_reissue_interval`. The discovery document changes with every restart, as `startTime` does.
+- `/topology`, `/discovery` and `/healthcheck` no longer call the NRM. The documents are served from the
+  database and answer `503` until the first refresh has stored them. With `healthcheck_with_topology` the
+  health check fails when no refresh has succeeded within `topology_refresh_max_age`.
+- The STPs in the topology document are sorted by id.
+- With `manual_topology`, an STP changed with the `stp` subcommand shows up in the documents within one
+  `topology_refresh_interval`.
+- `topology_freshness` is deprecated and ignored, with a warning at startup when it is set; use
+  `topology_refresh_interval`.
 - Supported Python versions are 3.13 to 3.15. Python 3.12 is no longer supported.
 - The MCP port mapping file is read as UTF-8 on every Python version, as Python 3.15 does by default.
 

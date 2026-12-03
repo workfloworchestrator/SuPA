@@ -29,6 +29,24 @@ spec:
       name: grpc
   selector:
     {{- include "SuPA.selectorLabels" . | nindent 4 }}
+{{- if .Values.refresh.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-refresh" (include "SuPA.fullname" .) }}
+  labels:
+    {{- include "SuPA.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP  # never exposed outside the cluster, whatever service.type is
+  ports:
+    - port: {{ .Values.refresh.port }}
+      targetPort: refresh
+      protocol: TCP
+      name: refresh
+  selector:
+    {{- include "SuPA.selectorLabels" . | nindent 4 }}
+{{- end }}
 {{- if .Values.mcp.enabled }}
 ---
 apiVersion: v1

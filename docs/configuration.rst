@@ -137,6 +137,12 @@ are available:
                                   [default: localhost]
   --document-server-port INTEGER  Port that the document server listens on.
                                   [default: 4321]
+  --refresh-server-enabled        Start the server that accepts POST /refresh,
+                                  to refresh the topology on request.
+  --refresh-server-host TEXT      Host that the refresh server listens on.
+                                  [default: localhost]
+  --refresh-server-port INTEGER   Port that the refresh server listens on.
+                                  [default: 4322]
   --scheduler-max-workers INTEGER
                                   Maximum number of workers to execute
                                   scheduler jobs.  [default: 12]
@@ -174,15 +180,66 @@ are available:
                                   -159.996719]
   --topology-name TEXT            Descriptive name for the exposed topology.
                                   [default: example.domain topology]
-  --topology-freshness INTEGER    Number of seconds before fetching topology
-                                  from backend again.  [default: 60]
-  --healthcheck-with-topology     SuPA health check with call to
-                                  Backend.topology() to assess NRM health.
+  --topology-freshness INTEGER    Deprecated and ignored, see
+                                  --topology-refresh-interval.  [default: 60]
+  --topology-refresh-interval INTEGER
+                                  Number of seconds between two runs of the
+                                  job that reads the topology from the
+                                  backend.  [default: 60]
+  --topology-refresh-max-age INTEGER
+                                  Number of seconds without a successful
+                                  topology refresh after which the health
+                                  check fails.  [default: 180]
+  --document-reissue-interval INTEGER
+                                  Number of seconds after which an unchanged
+                                  topology or discovery document gets a new
+                                  version.  [default: 86400]
+  --document-lifetime INTEGER     Number of seconds from the version of a
+                                  topology or discovery document to its
+                                  expiry.  [default: 604800]
+  --healthcheck-with-topology     Fail the SuPA health check when no topology
+                                  refresh has succeeded within
+                                  --topology-refresh-max-age.
   --backend-health-check-interval INTEGER
                                   The interval between health checks of all
                                   active connections in the NRM.  [default:
                                   60]
 
+The ``refresh_token`` setting has no command line option, so that it does not show up in the process list.
+
+Topology refresh
+................
+
+A job reads the STPs from the backend at startup and then every ``topology_refresh_interval`` seconds,
+updates the STP administration
+and stores the topology and discovery documents in the database.
+The ``/topology`` and ``/discovery`` endpoints serve these stored documents and never call the backend.
+Until the first run has stored them they answer ``503``.
+With ``--manual-topology`` the job does not call the backend and builds the documents from the STP administration,
+so an STP changed with the ``stp`` subcommand shows up within one interval.
+
+The ``version`` of a document is the time of its last change, with a resolution of one second.
+It changes only when the content changes,
+or once per ``document_reissue_interval`` to move the expiry of an unchanged document,
+and it never decreases.
+The expiry is ``document_lifetime`` after the version.
+Keep ``document_lifetime`` well above ``document_reissue_interval``,
+as an expired document makes the domain disappear from path finding;
+``supa serve`` refuses to start when it is not above it.
+The endpoints send ``Last-Modified`` and answer ``304`` when ``If-Modified-Since`` is not older than the version.
+
+With ``--healthcheck-with-topology`` the ``/healthcheck`` endpoint fails
+when no run has succeeded within ``topology_refresh_max_age`` seconds.
+
+To make a change in the NRM visible without waiting for the interval,
+the NRM can send ``POST /refresh`` to the refresh server,
+which is off by default (``refresh_server_enabled``) and has its own host and port.
+It is a separate server so that it can stay out of reach of the routes that expose the document server.
+The optional JSON body ``{"process_id": "<uuid>", "subscription_id": "<uuid>", "topology": "<name>"}``
+is only used for the log.
+SuPA answers ``202`` at once and refreshes in the background.
+Requests that arrive during a refresh share one more run after it.
+When ``refresh_token`` is set, the request needs the header ``Authorization: Bearer <refresh_token>``.
 
 Subcommand stp
 ..............

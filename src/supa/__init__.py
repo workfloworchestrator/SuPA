@@ -185,6 +185,13 @@ class Settings(BaseSettings):
     document_server_host: str = "localhost"
     document_server_port: int = 4321
 
+    refresh_server_enabled: bool = False
+    refresh_server_host: str = "localhost"
+    refresh_server_port: int = 4322
+    """The host and port of the server that accepts ``POST /refresh``, separate from the document server."""
+    refresh_token: str | None = None
+    """When set, ``POST /refresh`` requires the header ``Authorization: Bearer <refresh_token>``."""
+
     # Each gRPC worker can schedule at least one job, hence the number of scheduler workers should
     # be at least as many as the gRPC ones. We include a couple extra for non-gRPC initiated jobs.
     scheduler_max_workers: int = grpc_server_max_workers + 4
@@ -193,7 +200,15 @@ class Settings(BaseSettings):
     database_file: Path | None = None  # deprecated
     database_uri: str = "sqlite:///supa.db"
 
-    topology_freshness: int = 60
+    topology_freshness: int = 60  # deprecated and ignored, see topology_refresh_interval
+    topology_refresh_interval: int = 60
+    """Seconds between two runs of the job that reads the STPs from the NRM and builds the documents."""
+    topology_refresh_max_age: int = 180
+    """Seconds after which the health check fails when no refresh run has succeeded, see healthcheck_with_topology."""
+    document_reissue_interval: int = 24 * 3600
+    """Seconds after which an unchanged document gets a new version, so that its expiry moves."""
+    document_lifetime: int = 7 * 24 * 3600
+    """Seconds from the version of a document to its expiry. Keep it well above document_reissue_interval."""
     log_level: str = ""
     sql_echo_enable: bool = False
 

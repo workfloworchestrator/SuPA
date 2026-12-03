@@ -129,6 +129,14 @@ config: {}
 #      wfo_customer_id=00000000-0000-0000-0000-000000000000
 #      wfo_product_id=00000000-0000-0000-0000-000000000000
 
+# Server that accepts POST /refresh from the NRM, so that an STP change shows up in the documents at once.
+# It gets its own container port and Service, which no ingress uses: do not route it from outside the cluster.
+# Set the optional bearer token as env var REFRESH_TOKEN through the secretProviderClass.
+refresh:
+  enabled: false
+  host: "0.0.0.0"
+  port: 4322
+
 mcp:
   enabled: false
   host: "0.0.0.0"

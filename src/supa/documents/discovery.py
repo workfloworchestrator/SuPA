@@ -58,14 +58,14 @@ Example discovery document::
 """
 
 import importlib.metadata
-from datetime import timedelta
-from typing import Union
+from datetime import datetime
+from typing import cast
 
 import cherrypy
 from lxml.etree import Element, QName, SubElement, tostring  # noqa: S410
 
 from supa import settings
-from supa.util.timestamp import current_timestamp
+from supa.documents.store import NSA, serve_document
 
 """Namespace map for discovery document."""
 nsmap = {
@@ -74,67 +74,78 @@ nsmap = {
 }
 
 
+def build_discovery(version: datetime, expires: datetime) -> bytes:
+    """Build the NSI discovery document.
+
+    Args:
+        version: Version of the document.
+        expires: Expiry of the document.
+
+    Returns:
+        The document as ISO-8859-1 encoded XML.
+    """
+    nsa = Element(QName(nsmap["nsa"], "nsa"), nsmap=nsmap)
+    nsa_name = SubElement(nsa, "name")
+    software_version = SubElement(nsa, "softwareVersion")
+    start_time = SubElement(nsa, "startTime")
+    admin_contact = SubElement(nsa, "adminContact")
+    vcard = SubElement(admin_contact, QName(nsmap["vcard"], "vcard"))
+    vcard_uid = SubElement(vcard, QName(nsmap["vcard"], "uid"))
+    vcard_uid_uri = SubElement(vcard_uid, QName(nsmap["vcard"], "uri"))
+    vcard_prodid = SubElement(vcard, QName(nsmap["vcard"], "prodid"))
+    vcard_prodid_text = SubElement(vcard_prodid, QName(nsmap["vcard"], "text"))
+    vcard_rev = SubElement(vcard, QName(nsmap["vcard"], "rev"))
+    vcard_rev_timestamp = SubElement(vcard_rev, QName(nsmap["vcard"], "timestamp"))
+    vcard_kind = SubElement(vcard, QName(nsmap["vcard"], "kind"))
+    vcard_kind_text = SubElement(vcard_kind, QName(nsmap["vcard"], "text"))
+    vcard_fn = SubElement(vcard, QName(nsmap["vcard"], "fn"))
+    vcard_fn_text = SubElement(vcard_fn, QName(nsmap["vcard"], "text"))
+    vcard_n = SubElement(vcard, QName(nsmap["vcard"], "n"))
+    vcard_n_surname = SubElement(vcard_n, QName(nsmap["vcard"], "surname"))
+    vcard_n_given = SubElement(vcard_n, QName(nsmap["vcard"], "given"))
+    location = SubElement(nsa, "location")
+    nsa_latitude = SubElement(location, "latitude")
+    nsa_longitude = SubElement(location, "longitude")
+    network_id = SubElement(nsa, "networkId")
+    topology_interface = SubElement(nsa, "interface")
+    topology_type = SubElement(topology_interface, "type")
+    topology_href = SubElement(topology_interface, "href")
+    provider_interface = SubElement(nsa, "interface")
+    provider_type = SubElement(provider_interface, "type")
+    provider_href = SubElement(provider_interface, "href")
+    SubElement(nsa, "feature", {"type": "vnd.ogf.nsi.cs.v2.role.uPA"})
+
+    nsa.set("id", settings.nsa_id)
+    nsa.set("version", version.isoformat(timespec="seconds"))
+    nsa.set("expires", expires.isoformat(timespec="seconds"))
+    nsa_name.text = settings.nsa_name
+    software_version.text = f"SuPA {importlib.metadata.version('SuPA')}"
+    start_time.text = settings.nsa_start_time.isoformat(timespec="seconds")
+    # A unique identifier for the object
+    vcard_uid_uri.text = f"{settings.nsa_exposed_url}{settings.nsa_provider_path}#adminContact"
+    # The identifier of the product that created the vCard object
+    vcard_prodid_text.text = f"SuPA-{settings.nsa_host}"
+    # The revision datetime of the vCard object yyyymmddTHHMMSSZ
+    vcard_rev_timestamp.text = settings.nsa_owner_timestamp
+    vcard_kind_text.text = "Individual"
+    vcard_fn_text.text = f"{settings.nsa_owner_firstname} {settings.nsa_owner_lastname}"
+    vcard_n_surname.text = settings.nsa_owner_lastname
+    vcard_n_given.text = settings.nsa_owner_firstname
+    nsa_latitude.text = settings.nsa_latitude
+    nsa_longitude.text = settings.nsa_longitude
+    network_id.text = settings.topology_id
+    topology_type.text = "application/vnd.ogf.nsi.topology.v2+xml"
+    topology_href.text = f"{settings.nsa_exposed_url}{settings.nsa_topology_path}"
+    provider_type.text = "application/vnd.ogf.nsi.cs.v2.provider+soap"
+    provider_href.text = f"{settings.nsa_provider_exposed_url}{settings.nsa_provider_path}"
+
+    return cast(bytes, tostring(nsa, encoding="iso-8859-1", pretty_print=True))
+
+
 class DiscoveryEndpoint(object):
-    """A cherryPy application to generate a NSI discovery document."""
+    """A cherryPy application that serves the NSI discovery document stored by the refresh job."""
 
     @cherrypy.expose  # type: ignore[untyped-decorator]
-    def index(self) -> Union[str, bytes]:
-        """Index returns the generated NSI discovery document."""
-        nsa = Element(QName(nsmap["nsa"], "nsa"), nsmap=nsmap)
-        nsa_name = SubElement(nsa, "name")
-        software_version = SubElement(nsa, "softwareVersion")
-        start_time = SubElement(nsa, "startTime")
-        admin_contact = SubElement(nsa, "adminContact")
-        vcard = SubElement(admin_contact, QName(nsmap["vcard"], "vcard"))
-        vcard_uid = SubElement(vcard, QName(nsmap["vcard"], "uid"))
-        vcard_uid_uri = SubElement(vcard_uid, QName(nsmap["vcard"], "uri"))
-        vcard_prodid = SubElement(vcard, QName(nsmap["vcard"], "prodid"))
-        vcard_prodid_text = SubElement(vcard_prodid, QName(nsmap["vcard"], "text"))
-        vcard_rev = SubElement(vcard, QName(nsmap["vcard"], "rev"))
-        vcard_rev_timestamp = SubElement(vcard_rev, QName(nsmap["vcard"], "timestamp"))
-        vcard_kind = SubElement(vcard, QName(nsmap["vcard"], "kind"))
-        vcard_kind_text = SubElement(vcard_kind, QName(nsmap["vcard"], "text"))
-        vcard_fn = SubElement(vcard, QName(nsmap["vcard"], "fn"))
-        vcard_fn_text = SubElement(vcard_fn, QName(nsmap["vcard"], "text"))
-        vcard_n = SubElement(vcard, QName(nsmap["vcard"], "n"))
-        vcard_n_surname = SubElement(vcard_n, QName(nsmap["vcard"], "surname"))
-        vcard_n_given = SubElement(vcard_n, QName(nsmap["vcard"], "given"))
-        location = SubElement(nsa, "location")
-        nsa_latitude = SubElement(location, "latitude")
-        nsa_longitude = SubElement(location, "longitude")
-        network_id = SubElement(nsa, "networkId")
-        topology_interface = SubElement(nsa, "interface")
-        topology_type = SubElement(topology_interface, "type")
-        topology_href = SubElement(topology_interface, "href")
-        provider_interface = SubElement(nsa, "interface")
-        provider_type = SubElement(provider_interface, "type")
-        provider_href = SubElement(provider_interface, "href")
-        SubElement(nsa, "feature", {"type": "vnd.ogf.nsi.cs.v2.role.uPA"})
-
-        now = current_timestamp()
-
-        nsa.set("id", settings.nsa_id)
-        nsa.set("version", now.isoformat(timespec="seconds"))
-        nsa.set("expires", (now + timedelta(weeks=1)).isoformat(timespec="seconds"))
-        nsa_name.text = settings.nsa_name
-        software_version.text = f"SuPA {importlib.metadata.version('SuPA')}"
-        start_time.text = settings.nsa_start_time.isoformat(timespec="seconds")
-        # A unique identifier for the object
-        vcard_uid_uri.text = f"{settings.nsa_exposed_url}{settings.nsa_provider_path}#adminContact"
-        # The identifier of the product that created the vCard object
-        vcard_prodid_text.text = f"SuPA-{settings.nsa_host}"
-        # The revision datetime of the vCard object yyyymmddTHHMMSSZ
-        vcard_rev_timestamp.text = settings.nsa_owner_timestamp
-        vcard_kind_text.text = "Individual"
-        vcard_fn_text.text = f"{settings.nsa_owner_firstname} {settings.nsa_owner_lastname}"
-        vcard_n_surname.text = settings.nsa_owner_lastname
-        vcard_n_given.text = settings.nsa_owner_firstname
-        nsa_latitude.text = settings.nsa_latitude
-        nsa_longitude.text = settings.nsa_longitude
-        network_id.text = settings.topology_id
-        topology_type.text = "application/vnd.ogf.nsi.topology.v2+xml"
-        topology_href.text = f"{settings.nsa_exposed_url}{settings.nsa_topology_path}"
-        provider_type.text = "application/vnd.ogf.nsi.cs.v2.provider+soap"
-        provider_href.text = f"{settings.nsa_provider_exposed_url}{settings.nsa_provider_path}"
-
-        return tostring(nsa, encoding="iso-8859-1", pretty_print=True)  # .decode('iso-8859-1')
+    def index(self) -> bytes:
+        """Index returns the stored NSI discovery document."""
+        return serve_document(NSA)
