@@ -37,7 +37,10 @@ from tabulate import tabulate
 from supa import current_timestamp, hide_password, init_app, recover_jobs, settings
 from supa.db.model import P2PCriteria, Schedule
 from supa.documents import webengine
+from supa.documents.refresh import start_refresh_server
+from supa.documents.store import settings_problems
 from supa.grpc_nsi import connection_provider_pb2_grpc
+from supa.job.topology import start_refresh_job
 from supa.util.vlan import VlanRanges
 
 logger = structlog.get_logger(__name__)
@@ -221,6 +224,23 @@ def cli() -> None:
     help="Port that the document server listens on.",
 )
 @click.option(
+    "--refresh-server-enabled",
+    default=settings.refresh_server_enabled,
+    is_flag=True,
+    help="Start the server that accepts POST /refresh, to refresh the topology on request.",
+)
+@click.option(
+    "--refresh-server-host",
+    default=settings.refresh_server_host,
+    help="Host that the refresh server listens on.",
+)
+@click.option(
+    "--refresh-server-port",
+    default=settings.refresh_server_port,
+    type=int,
+    help="Port that the refresh server listens on.",
+)
+@click.option(
     "--scheduler-max-workers",
     default=settings.scheduler_max_workers,
     type=int,
@@ -311,13 +331,37 @@ def cli() -> None:
     "--topology-freshness",
     default=settings.topology_freshness,
     type=int,
-    help="Number of seconds before fetching topology from backend again.",
+    help="Deprecated and ignored, see --topology-refresh-interval.",
+)
+@click.option(
+    "--topology-refresh-interval",
+    default=settings.topology_refresh_interval,
+    type=int,
+    help="Number of seconds between two runs of the job that reads the topology from the backend.",
+)
+@click.option(
+    "--topology-refresh-max-age",
+    default=settings.topology_refresh_max_age,
+    type=int,
+    help="Number of seconds without a successful topology refresh after which the health check fails.",
+)
+@click.option(
+    "--document-reissue-interval",
+    default=settings.document_reissue_interval,
+    type=int,
+    help="Number of seconds after which an unchanged topology or discovery document gets a new version.",
+)
+@click.option(
+    "--document-lifetime",
+    default=settings.document_lifetime,
+    type=int,
+    help="Number of seconds from the version of a topology or discovery document to its expiry.",
 )
 @click.option(
     "--healthcheck-with-topology",
     default=settings.healthcheck_with_topology,
     is_flag=True,
-    help="SuPA health check with call to Backend.topology() to assess NRM health.",
+    help="Fail the SuPA health check when no topology refresh has succeeded within --topology-refresh-max-age.",
 )
 @click.option(
     "--backend-health-check-interval",
@@ -360,6 +404,9 @@ def serve(
     grpc_client_insecure_port: str,
     document_server_host: str,
     document_server_port: int,
+    refresh_server_enabled: bool,
+    refresh_server_host: str,
+    refresh_server_port: int,
     scheduler_max_workers: int,
     org_id: str,
     topology: str,
@@ -382,6 +429,10 @@ def serve(
     nsa_longitude: str,
     topology_name: str,
     topology_freshness: int,
+    topology_refresh_interval: int,
+    topology_refresh_max_age: int,
+    document_reissue_interval: int,
+    document_lifetime: int,
     healthcheck_with_topology: bool,
     backend_health_check_interval: int,
     mcp_enable: bool | None,
@@ -398,6 +449,9 @@ def serve(
     settings.grpc_client_insecure_port = grpc_client_insecure_port
     settings.document_server_host = document_server_host
     settings.document_server_port = document_server_port
+    settings.refresh_server_enabled = refresh_server_enabled
+    settings.refresh_server_host = refresh_server_host
+    settings.refresh_server_port = refresh_server_port
     settings.scheduler_max_workers = scheduler_max_workers
     settings.org_id = org_id
     settings.topology = topology
@@ -420,8 +474,23 @@ def serve(
     settings.nsa_longitude = nsa_longitude
     settings.topology_name = topology_name
     settings.topology_freshness = topology_freshness
+    settings.topology_refresh_interval = topology_refresh_interval
+    settings.topology_refresh_max_age = topology_refresh_max_age
+    settings.document_reissue_interval = document_reissue_interval
+    settings.document_lifetime = document_lifetime
     settings.healthcheck_with_topology = healthcheck_with_topology
     settings.backend_health_check_interval = backend_health_check_interval
+
+    if topology_freshness != type(settings).model_fields["topology_freshness"].default:
+        logger.warning(
+            "topology_freshness is deprecated and ignored, the NRM is read every topology_refresh_interval seconds",
+            topology_freshness=topology_freshness,
+            topology_refresh_interval=topology_refresh_interval,
+        )
+    if problems := settings_problems():
+        for problem in problems:
+            logger.error(problem)
+        exit(1)
 
     # MCP server CLI overrides — env/file values stay in `settings` unless the operator
     # passes a flag explicitly. Startup is gated solely on `mcp_enable`.
@@ -449,6 +518,8 @@ def serve(
     connection_provider_pb2_grpc.add_ConnectionProviderServicer_to_server(ConnectionProviderService(), grpc_server)
     grpc_server.add_insecure_port(f"{settings.grpc_server_insecure_host}:{settings.grpc_server_insecure_port}")
 
+    if settings.refresh_server_enabled:
+        start_refresh_server()
     webengine.start()
 
     grpc_server.start()
@@ -459,6 +530,7 @@ def serve(
         grpc_server_insecure_port=settings.grpc_server_insecure_port,
     )
 
+    start_refresh_job()
     recover_jobs()
 
     def graceful_shutdown(signum, frame):  # type: ignore [no-untyped-def]

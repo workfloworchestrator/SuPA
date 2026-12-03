@@ -117,6 +117,30 @@ SQLAlchemy ORM with composite/natural keys. Default SQLite (WAL mode), optional 
 ### Web Server
 
 CherryPy serves NSI Discovery and Topology XML documents on a separate HTTP port from the gRPC server.
+The endpoints only read the `document` table, they never call the NRM; `/healthcheck` neither.
+
+### Topology refresh
+
+`TopologyRefreshJob` (`job/topology.py`) runs at startup (`start_refresh_job`, called from `serve`, not from
+`init_app`, so tests do not start it) and every `topology_refresh_interval`. One run reads
+`backend.topology()` (skipped with `manual_topology`), syncs the `topology` table (`sync_stps`) and stores
+new versions of both documents (`documents/store.py:update_document`).
+
+- Concurrency: `state.busy` means a run is active or queued; `state.waiting` holds the triggers that arrived
+  after it started. A run loops until nothing waits, so triggers during a run give exactly one more run. A timer
+  run that finds `busy` returns. Exceptions are logged and swallowed, only a `BaseException` escapes, after
+  clearing `busy`. Every trigger job has its own job id: the executor counts instances per id and releases the
+  count only after the job returned, so a shared id lets a quick second trigger be skipped silently
+  (`max_instances=1`, logged at a level SuPA silences) while `busy` stays set and no run happens again.
+- Versions: the hash covers the document built with `EPOCH` as version and expiry. A new version is `now` when
+  the hash changed or the stored one is older than `document_reissue_interval`, and at least stored + 1 s.
+  nsi-dds replaces a document only for a strictly greater version and deletes it at expiry, so never let a
+  version go down or the expiry lapse. The discovery document includes `startTime` and `softwareVersion`, so it
+  changes at every restart. `build_topology` sorts STPs by id; unsorted PostgreSQL row order would change the hash.
+- `POST /refresh` (`documents/refresh.py`) is a separate cheroot server on its own tree and port, enabled by
+  `refresh_server_enabled`. Keep it off the paths that deployments route publicly (`/topology`, `/discovery`).
+  It answers 202 and calls `request_refresh`, never the NRM. Its body is optional, capped at 4 KB and used for
+  the log only. Created in `serve`, because `supa.documents` reads settings at import, before CLI options apply.
 
 ## Versioning
 

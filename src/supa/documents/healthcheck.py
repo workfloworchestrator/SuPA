@@ -18,18 +18,16 @@ import cherrypy
 from htmlgen import Document, Heading, Paragraph
 
 from supa import settings
-from supa.documents.topology import refresh_topology
-from supa.job.shared import NsiException
 
 
 def _check_topology() -> bool:
-    """Verify if it is possible to fetch the topology."""
-    try:
-        refresh_topology()
-    except NsiException:
-        return False
-    else:
-        return True
+    """Verify that the topology refresh job has succeeded within ``topology_refresh_max_age`` seconds.
+
+    The check does not call the NRM, the refresh job does.
+    """
+    from supa.job.topology import refresh_age
+
+    return refresh_age().total_seconds() <= settings.topology_refresh_max_age
 
 
 class HealthcheckEndpoint(object):

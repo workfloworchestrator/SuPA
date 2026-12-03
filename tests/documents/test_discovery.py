@@ -1,6 +1,7 @@
 import importlib.metadata
 
 import cherrypy
+import pytest
 from cherrypy.test import helper
 from lxml.etree import fromstring, tostring  # noqa: S410
 
@@ -52,6 +53,7 @@ discovery = b"""<?xml version=\'1.0\' encoding=\'iso-8859-1\'?>
 """  # noqa: E501, B950
 
 
+@pytest.mark.usefixtures("stored_documents")
 class SimpleCPTest(helper.CPWebCase):
     """Simple Cherry Pie test server."""
 
