@@ -13,7 +13,7 @@ jobs:
         python-version: ["3.13", "3.14", "3.15"]
         database: ["sqlite", "postgresql"]
       fail-fast: true
-    container: ubuntu:latest@sha256:2431ef40ba297198424288808116592542a461063c4abe97e2bbe048582b8d49
+    container: ubuntu:latest@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
     services:
       postgres:
         image: postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
