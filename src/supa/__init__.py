@@ -121,6 +121,13 @@ structlog.configure(
 
 logger = structlog.get_logger(__name__)
 
+NOTIFY_EXECUTOR = "notify"
+"""Scheduler executor of the DDS notification jobs. They wait for PolyNSI, so they must not use the workers of the
+connection jobs."""
+
+NOTIFY_WORKERS = 4
+"""Number of workers of :data:`NOTIFY_EXECUTOR`."""
+
 ENV_FILE_NAME = "supa.env"
 
 
@@ -209,6 +216,8 @@ class Settings(BaseSettings):
     """Seconds after which an unchanged document gets a new version, so that its expiry moves."""
     document_lifetime: int = 7 * 24 * 3600
     """Seconds from the version of a document to its expiry. Keep it well above document_reissue_interval."""
+    dds_provider_enabled: bool = False
+    """Serve the ``DiscoveryProvider`` gRPC calls and notify DDS subscribers; when off, RPCs are ``UNIMPLEMENTED``."""
     log_level: str = ""
     sql_echo_enable: bool = False
 
@@ -561,7 +570,10 @@ def init_app(with_scheduler: bool = True) -> None:
         # Initialize and start the scheduler
         jobstores = {"default": MemoryJobStore()}
         logger.info("Configuring scheduler executor.", scheduler_max_workers=settings.scheduler_max_workers)
-        executors = {"default": ThreadPoolExecutor(settings.scheduler_max_workers)}
+        executors = {
+            "default": ThreadPoolExecutor(settings.scheduler_max_workers),
+            NOTIFY_EXECUTOR: ThreadPoolExecutor(NOTIFY_WORKERS),
+        }
         # misfire_grace_time (int) – the time (in seconds) how much this job’s execution is allowed to be late
         # (None means “allow the job to run no matter how late it is”)
         job_defaults = {"coalesce": False, "max_instances": 1, "misfire_grace_time": None}
@@ -598,7 +610,7 @@ def recover_jobs() -> None:
         recovered_jobs.extend(job_type.recover())
     logger.info("Recovering jobs.", num_recovered_jobs=len(recovered_jobs))
     for job in recovered_jobs:
-        scheduler.add_job(job, trigger=job.trigger(), id=job.job_id)
+        scheduler.add_job(job, trigger=job.trigger(), id=job.job_id, executor=job.executor)
     for job in scheduler.get_jobs():
         next_run_time = job.next_run_time.isoformat()
         logger.debug("scheduled job", job=job.id, next_run_time=next_run_time)

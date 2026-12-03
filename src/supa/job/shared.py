@@ -48,6 +48,9 @@ class Job(metaclass=ABCMeta):
 
     registry: ClassVar[List[Type[Job]]] = []
 
+    executor: ClassVar[str] = "default"
+    """Name of the scheduler executor that runs this kind of job."""
+
     @classmethod
     def __init_subclass__(cls: Type[Job]) -> None:
         """Register sub classes for job recovery purposes."""

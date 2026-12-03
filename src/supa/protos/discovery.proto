@@ -1,0 +1,90 @@
+syntax = "proto3";
+
+package discovery;
+
+import "google/protobuf/timestamp.proto";
+
+option java_multiple_files = true;
+option java_package = "org.ogf.nsi.grpc.discovery";
+
+// NSI document types as nsi-dds names them.
+enum DocumentType {
+  DOCUMENT_TYPE_UNSPECIFIED = 0;
+  DOCUMENT_TYPE_NSA = 1;       // vnd.ogf.nsi.nsa.v1+xml (discovery document)
+  DOCUMENT_TYPE_TOPOLOGY = 2;  // vnd.ogf.nsi.topology.v2+xml
+}
+
+message Document {
+  DocumentType type = 1;
+  string id = 2;                           // NSA id for an NSA document, Topology id for a topology document
+  string nsa = 3;                          // NSA id
+  google.protobuf.Timestamp version = 4;   // one-second resolution, strictly increasing per document
+  google.protobuf.Timestamp expires = 5;
+  bytes content = 6;                       // the XML document, uncompressed
+}
+
+message Subscription {
+  string id = 1;
+  string requester_id = 2;
+  string callback = 3;
+  string accept = 4;                       // media type for notifications: the subscriber's Accept header
+  google.protobuf.Timestamp created = 5;
+  google.protobuf.Timestamp last_modified = 6;
+}
+
+message GetDocumentRequest {
+  DocumentType type = 1;
+}
+
+message AddSubscriptionRequest {
+  string requester_id = 1;
+  string callback = 2;
+  string accept = 3;
+}
+
+message ListSubscriptionsRequest {
+  string requester_id = 1;
+}
+
+message ListSubscriptionsResponse {
+  repeated Subscription subscriptions = 1;
+}
+
+message SubscriptionIdRequest {
+  string id = 1;
+}
+
+message DeleteSubscriptionResponse {}
+
+// Implemented by the uPA (SuPA). NOT_FOUND for an unknown document or subscription,
+// UNIMPLEMENTED when the DDS provider function is disabled.
+service DiscoveryProvider {
+  rpc GetDocument(GetDocumentRequest) returns (Document);
+  rpc AddSubscription(AddSubscriptionRequest) returns (Subscription);
+  rpc ListSubscriptions(ListSubscriptionsRequest) returns (ListSubscriptionsResponse);
+  rpc GetSubscription(SubscriptionIdRequest) returns (Subscription);
+  rpc DeleteSubscription(SubscriptionIdRequest) returns (DeleteSubscriptionResponse);
+}
+
+enum DocumentEvent {
+  DOCUMENT_EVENT_UNSPECIFIED = 0;
+  DOCUMENT_EVENT_NEW = 1;
+  DOCUMENT_EVENT_UPDATED = 2;
+}
+
+message NotifyRequest {
+  Subscription subscription = 1;
+  string provider_id = 2;                  // the uPA's NSA id
+  DocumentEvent event = 3;
+  repeated Document documents = 4;
+}
+
+message NotifyResponse {
+  int32 http_status = 1;                   // 0 when no HTTP response was received
+  string detail = 2;                       // reason phrase or transport error
+}
+
+// Implemented by PolyNSI: delivers one DDS notification to the subscriber's callback.
+service DiscoveryRequester {
+  rpc Notify(NotifyRequest) returns (NotifyResponse);
+}

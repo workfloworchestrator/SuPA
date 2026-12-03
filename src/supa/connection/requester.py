@@ -12,17 +12,30 @@
 #  limitations under the License.
 """Module with function for communication with the PolyNSI connection requester."""
 
+from functools import cache
+
 import grpc
 import structlog
 
 from supa import settings
 from supa.grpc_nsi.connection_requester_pb2_grpc import ConnectionRequesterStub
+from supa.grpc_nsi.discovery_pb2_grpc import DiscoveryRequesterStub
 
 logger = structlog.get_logger(__name__)
 
 
+def _channel() -> grpc.Channel:
+    """Open a channel to PolyNSI."""
+    return grpc.insecure_channel(f"{settings.grpc_client_insecure_host}:{settings.grpc_client_insecure_port}")
+
+
 def get_stub() -> ConnectionRequesterStub:
     """Get the connection requester stub."""
-    channel = grpc.insecure_channel(f"{settings.grpc_client_insecure_host}:{settings.grpc_client_insecure_port}")
-    stub = ConnectionRequesterStub(channel)
+    stub = ConnectionRequesterStub(_channel())
     return stub
+
+
+@cache
+def get_discovery_stub() -> DiscoveryRequesterStub:
+    """Get the discovery requester stub for the DDS notifications; the channel is made once."""
+    return DiscoveryRequesterStub(_channel())

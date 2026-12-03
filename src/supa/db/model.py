@@ -581,6 +581,19 @@ class Document(Base):
     content: Mapped[bytes]
 
 
+class DdsSubscription(Base):
+    """DB mapping for a DDS subscription: a DDS that wants a notification when one of our documents changes."""
+
+    __tablename__ = "dds_subscription"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    requester_id: Mapped[str] = mapped_column(index=True, comment="NSA id of the subscribing DDS")
+    callback: Mapped[str] = mapped_column(comment="URL that PolyNSI posts the notification to")
+    accept: Mapped[str] = mapped_column(comment="Media type for the notification, the subscriber's Accept header")
+    created: Mapped[datetime] = mapped_column(default=current_timestamp)
+    last_modified: Mapped[datetime] = mapped_column(default=current_timestamp, onupdate=current_timestamp)
+
+
 class Connection(Base):
     """DB mapping for registering connections to be build/built.
 

@@ -19,6 +19,7 @@ that is why parts of configuration of the uPA are applied to PolyNSI instead of 
 Please refer to the `PolyNSI configuration documentation <https://github.com/workfloworchestrator/PolyNSI/tree/documentation#configuration>`_
 for more details.
 Note that the discovery and topology documents are directly served by SuPA bypassing PolyNSI.
+Only the DDS subscriptions and notifications pass through PolyNSI, see `DDS provider`_.
 
 SuPA currently does not have TLS support,
 but PolyNSI does.
@@ -137,6 +138,9 @@ are available:
                                   [default: localhost]
   --document-server-port INTEGER  Port that the document server listens on.
                                   [default: 4321]
+  --dds-provider-enabled          Serve the discovery gRPC calls of PolyNSI
+                                  and notify DDS subscribers of changed
+                                  documents.
   --refresh-server-enabled        Start the server that accepts POST /refresh,
                                   to refresh the topology on request.
   --refresh-server-host TEXT      Host that the refresh server listens on.
@@ -240,6 +244,36 @@ is only used for the log.
 SuPA answers ``202`` at once and refreshes in the background.
 Requests that arrive during a refresh share one more run after it.
 When ``refresh_token`` is set, the request needs the header ``Authorization: Bearer <refresh_token>``.
+
+DDS provider
+............
+
+A DDS that lists SuPA as a peer of type ``application/vnd.ogf.nsi.dds.v1+xml`` learns about a changed document
+from a notification, instead of polling for it.
+PolyNSI offers the DDS REST API for that and keeps no state;
+SuPA stores the subscriptions and decides when to notify.
+The function is off by default (``dds_provider_enabled``); while it is off,
+the discovery RPCs that PolyNSI calls answer ``UNIMPLEMENTED`` and nothing is sent.
+
+- ``GetDocument`` returns the stored topology or discovery document, as the refresh job wrote it.
+- ``AddSubscription``, ``ListSubscriptions``, ``GetSubscription`` and ``DeleteSubscription`` manage
+  the subscriptions in the ``dds_subscription`` table.
+  A list holds only the subscriptions of the requester that asks, as nsi-dds deletes every other id in it.
+- Five seconds after a subscription was added, SuPA sends it all documents (event ``NEW``).
+  nsi-dds stores a subscription only after it has read the answer, and refuses a notification that arrives earlier.
+- Every time the refresh job stores a new version of a document, SuPA sends each subscription the changed
+  documents (event ``UPDATED``). That includes the daily reissue.
+- PolyNSI delivers the notification and reports the HTTP status.
+  Any status except ``202``, ``0`` for no answer included, deletes the subscription;
+  nsi-dds subscribes again within its subscription audit and then receives everything.
+  When PolyNSI itself cannot be reached, the subscription stays and the notification is retried after
+  5 s, 30 s and 2 min, with the document versions that are stored by then.
+  When the last retry fails the subscription is deleted too, so that nsi-dds subscribes again and receives all
+  documents: a later notification carries only the documents that changed then.
+- A delivered notification is logged at ``INFO``, a refused or retried one at ``WARNING``, with the subscription,
+  the callback, and the type, id and version of every document,
+  so that a version can be followed from the refresh job to the DDS.
+- A notification that is lost in a restart is made up for at startup, for subscriptions of the last few minutes.
 
 Subcommand stp
 ..............
