@@ -95,7 +95,7 @@ dev = [
     "pytest-grpc==0.8.0",
     "pytest-xdist==3.8.0",
     "ruff==0.17.6",
-    "types-paramiko==5.1.0.20261122",
+    "types-paramiko==5.1.0.20261125",
     "types-pytz==2026.6.0.20261122",
     "types-pyyaml>=6.0.12.20260408",
     "types-requests==2.33.0.20261030",
