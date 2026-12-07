@@ -20,7 +20,7 @@ services:
   # PolyNSI
   #
   polynsi:
-    image: ghcr.io/workfloworchestrator/polynsi:latest@sha256:69327c8ad4fd2eec192efd7a2e84cebe41d20cdc6e43537f367dd1ce02ac503e
+    image: ghcr.io/workfloworchestrator/polynsi:latest@sha256:e7b9e321a136047b27ea93dcdb553658fc2e76475228876496d6592492fa2dd5
     ports:
       - "8443:8443"
     configs:
