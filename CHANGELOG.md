@@ -7,8 +7,33 @@ and base-image updates are not listed, except for security fixes.
 
 ## [Unreleased]
 
+### Added
+
+- nso: `health_check`. A connection whose service is gone from NSO ends, as it does for wfo; an error reading
+  NSO, a 404 that does not come from NSO included, leaves it as it is.
+- nso: `nso_query_timeout` setting (default 12 s) for reading one service, with its own client so that the
+  health check does not wait as long as a commit.
+
+### Changed
+
+- nso: a failure of NSO, a timeout included, is logged and raised as `GenericRmError` (00800), not
+  `GenericInternalError` (00500). The reason is shortened to 200 characters.
+- nso: `terminate` deletes the service of the connection, whatever the data plane state, and a service that is
+  not in NSO counts as deleted. A failed delete leaves the reservation `Terminating` for a retry, where
+  `deactivate` ends in the final `DeactivateFailed`, and a service that a failed activate or deactivate left
+  behind is removed. A connection without circuit id, which provision allocates, does not contact NSO.
+- nso: deactivate of a service that NSO says it does not have succeeds, so a deactivate that runs again after a
+  restart, or for a service removed by hand, works. A 404 that does not come from NSO, such as one of an
+  ingress, is a failure.
+
 ### Fixed
 
+- nso: a create that fails after NSO committed the service, or that runs again after a restart, no longer
+  leaves a service in NSO that SuPA does not know. The service is read back; one that is in NSO with the
+  requested ports, VLANs and bandwidth is kept and the activation succeeds. A service with other ends is not
+  adopted.
+- nso: two provisions at the same time no longer get the same circuit id. An id in the `connections` table that
+  is not the prefix and a number, or a prefix without a trailing `_`, no longer fails every provision.
 - The health check no longer force ends a connection that was terminated or reached its end time while the
   check ran, and a connection that cannot be force ended no longer stops the check of the others (#623).
 - The health check cancels the scheduled end of a connection it force ends. A scheduled end that still
