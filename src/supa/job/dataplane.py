@@ -364,15 +364,29 @@ class AutoEndJob(Job):
         """Auto ending data plane request.
 
         Now that end time was reached schedule a DeactivateJob to deactivate the data plane.
+        A connection that failed or was terminated since this job was scheduled is left as it is.
         """
         self.log.info("Auto end data plane")
 
         from supa.db.session import db_session
 
         with db_session() as session:
-            reservation = session.query(Reservation).filter(Reservation.connection_id == self.connection_id).one()
+            # on PostgreSQL the lock keeps a concurrent health check from being overwritten between check and update
+            reservation = (
+                session.query(Reservation)
+                .filter(Reservation.connection_id == self.connection_id)
+                .with_for_update()
+                .one()
+            )
             dpsm = DataPlaneStateMachine(reservation, state_field="data_plane_state")
             lsm = LifecycleStateMachine(reservation, state_field="lifecycle_state")
+            if not (lsm.endtime_event in lsm.allowed_events and dpsm.deactivate_request in dpsm.allowed_events):
+                self.log.info(
+                    "Connection no longer active, not ended",
+                    lifecycle_state=reservation.lifecycle_state,
+                    data_plane_state=reservation.data_plane_state,
+                )
+                return
             lsm.endtime_event()
             dpsm.deactivate_request()
 

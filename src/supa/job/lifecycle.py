@@ -12,11 +12,13 @@
 #  limitations under the License.
 from __future__ import annotations
 
+from contextlib import suppress
 from datetime import timedelta
 from typing import List, Type
 from uuid import UUID
 
 import structlog
+from apscheduler.jobstores.base import JobLookupError
 from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 from more_itertools import flatten
@@ -235,7 +237,7 @@ class HealthCheckJob(Job):
                     self.log.exception("Force end of connection failed", connection_id=str(connection.connection_id))
 
     def _force_end(self, connection_id: UUID) -> None:
-        """Fail a connection whose circuit is gone from the NRM and send a forcedEnd errorEvent.
+        """Fail a connection whose circuit is gone from the NRM, cancel its AutoEndJob and send a forcedEnd errorEvent.
 
         A connection that was terminated or reached its end time since the list was read is left as it is.
         """
@@ -256,6 +258,12 @@ class HealthCheckJob(Job):
                     data_plane_state=reservation.data_plane_state,
                 )
                 return
+            if reservation.data_plane_state == DataPlaneStateMachine.AutoEnd.value:
+                from supa import scheduler
+
+                with suppress(JobLookupError):  # gone when the job just ran, AutoEndJob then skips the connection
+                    scheduler.remove_job(job_id=AutoEndJob(connection_id).job_id)
+                    self.log.info("Cancel auto end", connection_id=str(connection_id))
             lsm.forced_end_notification()
             dpsm.unhealthy()
             event = to_forced_end_event(

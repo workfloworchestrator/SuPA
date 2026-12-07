@@ -2,10 +2,13 @@ from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
+import pytest
+
 import tests.shared.state_machine as state_machine
 from supa.db.model import Reservation
 from supa.job.dataplane import ActivateJob, AutoEndJob, AutoStartJob, DeactivateJob
 from supa.util.timestamp import NO_END_DATE, current_timestamp
+from tests.shared.job import filter_caplog_records, set_states
 
 
 def test_activate_job_end_date(
@@ -137,6 +140,38 @@ def test_auto_end_job(connection_id: UUID, auto_end: None, get_stub: None, caplo
     # assert state_machine.is_deactivating(connection_id)
     # assert state_machine.passed_end_time(connection_id)
     assert "Schedule deactivate" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "lifecycle_state, data_plane_state",
+    [
+        pytest.param("FAILED", "UNHEALTHY", id="failed-by-health-check"),
+        pytest.param("TERMINATING", "AUTO_END", id="terminate-requested"),
+        pytest.param("TERMINATED", "DEACTIVATED", id="terminated"),
+        pytest.param("CREATED", "DEACTIVATING", id="released"),
+    ],
+)
+def test_auto_end_job_connection_no_longer_auto_end(
+    connection_id: UUID, lifecycle_state: str, data_plane_state: str, caplog: Any
+) -> None:
+    """Test AutoEndJob leaves a connection alone that is no longer in AutoEnd and does not raise."""
+    from supa.db.session import db_session
+
+    set_states(connection_id, lifecycle_state=lifecycle_state, data_plane_state=data_plane_state)
+
+    AutoEndJob(connection_id).__call__()
+
+    records = filter_caplog_records(caplog, "event", "Connection no longer active, not ended")
+    assert len(records) == 1
+    assert records[0].levelname == "INFO"
+    assert records[0].msg["connection_id"] == str(connection_id)
+    assert records[0].msg["lifecycle_state"] == lifecycle_state
+    assert records[0].msg["data_plane_state"] == data_plane_state
+    assert "Schedule deactivate" not in caplog.text
+    with db_session() as session:
+        reservation = session.query(Reservation).filter(Reservation.connection_id == connection_id).one()
+        assert reservation.lifecycle_state == lifecycle_state
+        assert reservation.data_plane_state == data_plane_state
 
 
 def test_auto_end_job_recover(connection_id: UUID, auto_end: None, get_stub: None, caplog: Any) -> None:
