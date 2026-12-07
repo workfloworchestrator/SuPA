@@ -1,15 +1,18 @@
 import datetime
 from typing import Any, Generator
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock, call
 from uuid import UUID
 
 import pytest
+from apscheduler.jobstores.base import JobLookupError
 
 import tests.shared.state_machine as state_machine
 from supa import settings
 from supa.db.model import Connection, Notification, P2PCriteria, Reservation, Schedule, connection_to_dict
+from supa.job.dataplane import AutoEndJob
 from supa.job.lifecycle import HealthCheckJob, TerminateJob
 from supa.util.timestamp import current_timestamp
+from tests.shared.job import filter_caplog_records, set_states
 from tests.shared.result import result_types
 
 
@@ -123,19 +126,6 @@ def test_terminate_job_trigger(connection_id: UUID, caplog: Any) -> None:
     assert current_timestamp() - job_trigger.run_date < datetime.timedelta(seconds=5)  # more or less now
 
 
-def filter_caplog_records(caplog: Any, msg: str, value: str) -> list[Any]:
-    """Return log records where `msg` exactly matches `value`."""
-    return [record for record in caplog.records if record.msg[msg] == value]
-
-
-def set_states(connection_id: UUID, **states: str) -> None:
-    """Set state columns of the reservation of a connection, as a terminate or an end time does."""
-    from supa.db.session import db_session
-
-    with db_session() as session:
-        session.query(Reservation).filter(Reservation.connection_id == connection_id).update(states)
-
-
 def notification_count(connection_id: UUID) -> int:
     """Return the number of notifications registered for a connection."""
     from supa.db.session import db_session
@@ -182,12 +172,16 @@ def test_health_check_job_unhealthy(
     connection: None,
     provisioned: None,
     data_plane: str,
+    scheduler: MagicMock,
     caplog: Any,
     monkeypatch: Any,
     get_stub: None,
     request: pytest.FixtureRequest,
 ) -> None:
-    """Test HealthCheckJob for one unhealthy connection, with the data plane activated or in auto end."""
+    """Test HealthCheckJob for one unhealthy connection, with the data plane activated or in auto end.
+
+    The AutoEndJob of a connection in auto end is removed, so that it does not run for the failed connection.
+    """
     from supa.nrm.backend import BaseBackend
 
     request.getfixturevalue(data_plane)
@@ -219,6 +213,29 @@ def test_health_check_job_unhealthy(
     assert records[1].msg["fsm"] == "DataPlaneStateMachine"
     assert records[1].msg["to_state"] == "Unhealthy"
     assert records[1].msg["connection_id"] == str(connection_id)
+    assert notification_count(connection_id) == 1
+    expected_calls = [call(job_id=AutoEndJob(connection_id).job_id)] if data_plane == "auto_end" else []
+    assert scheduler.remove_job.call_args_list == expected_calls
+
+
+def test_health_check_job_unhealthy_auto_end_job_already_ran(
+    connection_id: UUID,
+    connection: None,
+    provisioned: None,
+    auto_end: None,
+    scheduler: MagicMock,
+    monkeypatch: Any,
+    get_stub: None,
+) -> None:
+    """Test HealthCheckJob still fails the connection and sends the errorEvent when the AutoEndJob is already gone."""
+    from supa.nrm.backend import BaseBackend
+
+    scheduler.remove_job.side_effect = JobLookupError(AutoEndJob(connection_id).job_id)
+    monkeypatch.setattr(BaseBackend, "health_check", lambda self, **kwargs: False)
+
+    HealthCheckJob().__call__()
+
+    assert state_machine.is_failed(connection_id) and state_machine.is_unhealthy(connection_id)
     assert notification_count(connection_id) == 1
 
 
