@@ -7,6 +7,11 @@ and base-image updates are not listed, except for security fixes.
 
 ## [Unreleased]
 
+### Fixed
+
+- The health check no longer force ends a connection that was terminated or reached its end time while the
+  check ran, and a connection that cannot be force ended no longer stops the check of the others (#623).
+
 ## [0.7.0] - 2026-12-07
 
 ### Added

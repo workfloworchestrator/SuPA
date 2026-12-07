@@ -195,6 +195,7 @@ class HealthCheckJob(Job):
                 session.query(Connection)
                 .filter(
                     (Connection.connection_id == Reservation.connection_id)
+                    & (Reservation.lifecycle_state == LifecycleStateMachine.Created.value)
                     & (
                         (Reservation.data_plane_state == DataPlaneStateMachine.Activated.value)
                         | (Reservation.data_plane_state == DataPlaneStateMachine.AutoEnd.value)
@@ -227,29 +228,51 @@ class HealthCheckJob(Job):
                     reason=str(nsi_exception),
                 )
             elif not healthy:
-                with db_session() as session:
-                    reservation = (
-                        session.query(Reservation).filter(Reservation.connection_id == connection.connection_id).one()
-                    )
-                    lsm = LifecycleStateMachine(reservation, state_field="lifecycle_state")
-                    lsm.forced_end_notification()
-                    dpsm = DataPlaneStateMachine(reservation, state_field="data_plane_state")
-                    dpsm.unhealthy()
-                    event = to_forced_end_event(
-                        reservation,
-                        NsiException(
-                            GenericServiceError,
-                            "Unexpected failure of connection in NRM.",
-                            {
-                                Variable.CONNECTION_ID: str(connection.connection_id),
-                            },
-                        ),
-                    )
-                # send errorEvent to requester
-                stub = requester.get_stub()
-                self.log.debug("Sending message", method="Error", message=event)
-                register_notification(event, NotificationType.ErrorEvent)
-                stub.ErrorEvent(event)
+                try:
+                    self._force_end(connection.connection_id)
+                except Exception:
+                    # one connection must not keep the others from being checked
+                    self.log.exception("Force end of connection failed", connection_id=str(connection.connection_id))
+
+    def _force_end(self, connection_id: UUID) -> None:
+        """Fail a connection whose circuit is gone from the NRM and send a forcedEnd errorEvent.
+
+        A connection that was terminated or reached its end time since the list was read is left as it is.
+        """
+        from supa.db.session import db_session
+
+        with db_session() as session:
+            # on PostgreSQL the lock keeps a concurrent terminate from being overwritten between check and update
+            reservation = (
+                session.query(Reservation).filter(Reservation.connection_id == connection_id).with_for_update().one()
+            )
+            lsm = LifecycleStateMachine(reservation, state_field="lifecycle_state")
+            dpsm = DataPlaneStateMachine(reservation, state_field="data_plane_state")
+            if not (lsm.forced_end_notification in lsm.allowed_events and dpsm.unhealthy in dpsm.allowed_events):
+                self.log.info(
+                    "Connection no longer active, not failed",
+                    connection_id=str(connection_id),
+                    lifecycle_state=reservation.lifecycle_state,
+                    data_plane_state=reservation.data_plane_state,
+                )
+                return
+            lsm.forced_end_notification()
+            dpsm.unhealthy()
+            event = to_forced_end_event(
+                reservation,
+                NsiException(
+                    GenericServiceError,
+                    "Unexpected failure of connection in NRM.",
+                    {
+                        Variable.CONNECTION_ID: str(connection_id),
+                    },
+                ),
+            )
+        # send errorEvent to requester
+        stub = requester.get_stub()
+        self.log.debug("Sending message", method="Error", message=event)
+        register_notification(event, NotificationType.ErrorEvent)
+        stub.ErrorEvent(event)
 
     @classmethod
     def recover(cls: Type[HealthCheckJob]) -> List[Job]:
