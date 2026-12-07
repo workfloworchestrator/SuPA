@@ -7,6 +7,8 @@ and base-image updates are not listed, except for security fixes.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-07
+
 ### Added
 
 - A job reads the STPs from the NRM at startup and every `topology_refresh_interval` seconds (default 60),
@@ -498,7 +500,8 @@ No changes since 0.3.6.
         - ReserveCommitConfirmed
         - ReserveAbortConfirmed
 
-[Unreleased]: https://github.com/workfloworchestrator/SuPA/compare/0.6.6...HEAD
+[Unreleased]: https://github.com/workfloworchestrator/SuPA/compare/0.7.0...HEAD
+[0.7.0]: https://github.com/workfloworchestrator/SuPA/compare/0.6.6...0.7.0
 [0.6.6]: https://github.com/workfloworchestrator/SuPA/compare/0.6.5...0.6.6
 [0.6.5]: https://github.com/workfloworchestrator/SuPA/compare/0.6.4...0.6.5
 [0.6.4]: https://github.com/workfloworchestrator/SuPA/compare/0.6.3...0.6.4
