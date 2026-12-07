@@ -10,12 +10,13 @@ from statemachine import State
 
 import tests.shared.state_machine as state_machine
 from supa.connection.fsm import DataPlaneStateMachine
-from supa.db.model import Connection, Reservation
+from supa.db.model import Connection
 from supa.job.dataplane import DeactivateJob
 from supa.job.lifecycle import TerminateJob
 from supa.nrm import backend as backend_module
 from supa.nrm.backends.nso import Backend
-from tests.nrm.test_nso import (
+from tests.shared.job import set_states
+from tests.shared.nso import (
     CIRCUIT_ID,
     NO_SUCH_SERVICE,
     SERVICE_ENTRY,
@@ -52,15 +53,6 @@ def circuit(connection_id: UUID, connection: None) -> Generator[Ends, None, None
     yield ends
 
 
-def set_data_plane_state(connection_id: UUID, state: State) -> None:
-    """Put the data plane of the reservation in ``state``, as an earlier job would have left it."""
-    from supa.db.session import db_session
-
-    with db_session() as session:
-        reservation = session.query(Reservation).filter(Reservation.connection_id == connection_id).one()
-        reservation.data_plane_state = state.value
-
-
 def test_terminate_deletes_the_service_and_the_deactivate_after_it_succeeds(
     connection_id: UUID, nso_backend: Backend, circuit: Ends, terminating: None, activated: None, get_stub: None
 ) -> None:
@@ -92,6 +84,7 @@ def test_terminate_that_failed_is_retried_and_finds_the_service_gone(
     TerminateJob(connection_id).__call__()
     assert state_machine.is_terminated(connection_id)
     assert result_types(connection_id) == ["TerminateConfirmed"]
+    nso_backend.nso.delete.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -111,7 +104,7 @@ def test_terminate_removes_a_service_that_a_failed_job_left_behind(
     state: State,
 ) -> None:
     """Whatever the data plane state, terminate deletes the service, so one a failed job left in NSO is removed."""
-    set_data_plane_state(connection_id, state)
+    set_states(connection_id, data_plane_state=state.value)
     set_delete_read(nso_backend, service_response(service_body(*circuit)))
     TerminateJob(connection_id).__call__()
     assert state_machine.is_terminated(connection_id)
@@ -119,12 +112,11 @@ def test_terminate_removes_a_service_that_a_failed_job_left_behind(
 
 
 def test_terminate_does_not_delete_a_service_of_another_connection_that_activate_refused(
-    connection_id: UUID, nso_backend: Backend, circuit: Ends, terminating: None, get_stub: None
+    connection_id: UUID, nso_backend: Backend, circuit: Ends, terminating: None, activate_failed: None, get_stub: None
 ) -> None:
     """Activate refuses a service with the id that has other ends; the terminate that follows must leave it alone."""
     foreign = service_response(service_body(src_port_id="somebody-elses-port", src_vlan=999))
     set_delete_read(nso_backend, foreign)
-    set_data_plane_state(connection_id, DataPlaneStateMachine.ActivateFailed)
     TerminateJob(connection_id).__call__()
     assert state_machine.is_terminated(connection_id)
     nso_backend.nso.delete.assert_not_called()

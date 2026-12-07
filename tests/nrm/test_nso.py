@@ -5,10 +5,9 @@ answers are the ones RESTCONF specifies (RFC 8040); how a real NSO answers is fo
 """
 
 import json
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence
 from unittest.mock import MagicMock, patch
@@ -17,7 +16,7 @@ from uuid import UUID, uuid4
 import httpx2
 import pytest
 import structlog
-from nso_client import NotFoundError, RestConfError
+from nso_client import NotFoundError
 from pydantic import ValidationError
 from sqlalchemy import update
 
@@ -25,13 +24,25 @@ from supa.connection.error import GenericRmError
 from supa.db.model import Connection
 from supa.job.shared import NsiException
 from supa.nrm.backends import nso as nso_module
-from supa.nrm.backends.nso import MAX_REASON_LENGTH, Backend, BackendSettings
+from supa.nrm.backends.nso import MAX_REASON_LENGTH, Backend
+from tests.shared.nso import (
+    CIRCUIT_ID,
+    NO_SUCH_SERVICE,
+    NSO_URL,
+    READ_URL,
+    REQUEST,
+    SERVICE_ENTRY,
+    make_backend,
+    proxy_404,
+    restconf_error,
+    restconf_response,
+    service_body,
+    service_response,
+    set_delete_read,
+    set_read,
+    without_bandwidth,
+)
 
-CIRCUIT_ID = "NSI_L2VPN_10000"
-SERVICE_ENTRY = "/tailf-ncs:services/nsi-circuit:nsi-circuit={}"
-NSO_URL = "https://nso.test/restconf/data"
-REQUEST = httpx2.Request("GET", "https://nso.test/restconf")
-YANG_DATA_JSON = {"content-type": "application/yang-data+json"}
 CALL_ARGS = (uuid4(), 100, "port-a", 10, "port-b", 20, CIRCUIT_ID)
 """The arguments of every backend primitive: a service from port-a VLAN 10 to port-b VLAN 20 of 100 Mbps."""
 
@@ -40,99 +51,6 @@ KEPT = "create failed, but the service is in NSO"
 IN_USE = "the circuit id is in use in NSO by another service"
 NOT_DELETED = "the circuit id is in use in NSO by another service, not deleting"
 UNKNOWN_OWNER = "cannot tell whose service this is, deleting it"
-
-
-def make_backend(prefix: str = "NSI_L2VPN_", **overrides: Any) -> Backend:
-    """Build a ``Backend`` with mocked clients, without depending on ``nso.env`` discovery."""
-    backend = object.__new__(Backend)
-    backend.log = structlog.get_logger()
-    backend.backend_settings = BackendSettings(
-        nso_username="user",
-        nso_password="password",  # noqa: S106
-        nso_verify_ssl=False,
-        nso_circuit_id_prefix=prefix,
-        **overrides,
-    )
-    backend.nso = MagicMock(name="nso")
-    backend.nso.nso_url = NSO_URL
-    backend.nso_query = MagicMock(name="nso_query")
-    backend.nso_query.nso_url = NSO_URL
-    backend._circuit_id_lock = threading.Lock()
-    backend._missed = {}
-    return backend
-
-
-def restconf_response(status: int = 500, message: str = "boom") -> httpx2.Response:
-    """Build the answer NSO gives to a request that fails: a RESTCONF error."""
-    body = {
-        "ietf-restconf:errors": {"error": [{"error-type": "application", "error-tag": "x", "error-message": message}]}
-    }
-    return httpx2.Response(status, json=body, headers=YANG_DATA_JSON, request=REQUEST)
-
-
-def restconf_error(status: int = 500, message: str = "boom") -> RestConfError:
-    """Build the error ``nso_client`` raises for a RESTCONF error answer."""
-    return RestConfError(restconf_response(status, message))
-
-
-def proxy_404() -> httpx2.Response:
-    """Build the answer of an ingress without a route to NSO."""
-    return httpx2.Response(
-        404, content="<html>default backend - 404</html>", headers={"content-type": "text/html"}, request=REQUEST
-    )
-
-
-def service_body(
-    src_port_id: str = "port-a",
-    src_vlan: int = 10,
-    dst_port_id: str = "port-b",
-    dst_vlan: int = 20,
-    bandwidth: int = 100,
-) -> Dict[str, Any]:
-    """Build the body of the answer to a read of a service; the default ends are those of ``CALL_ARGS``."""
-    return {
-        "nsi-circuit:nsi-circuit": [
-            {
-                "circuit-id": CIRCUIT_ID,
-                "admin-state": "in-service",
-                "src-port-id": {"interface": src_port_id, "vlan-id": src_vlan},
-                "dst-port-id": {"interface": dst_port_id, "vlan-id": dst_vlan},
-                "bandwidth": bandwidth,
-            }
-        ]
-    }
-
-
-def service_response(body: Optional[Dict[str, Any]] = None) -> httpx2.Response:
-    """Build the answer of NSO to a read of a service that exists."""
-    return httpx2.Response(200, json=service_body() if body is None else body, headers=YANG_DATA_JSON, request=REQUEST)
-
-
-NO_SUCH_SERVICE = restconf_response(404, "no such list entry")
-
-
-def set_read(backend: Backend, outcome: Any, client: str = "nso_query") -> None:
-    """Let the next reads of ``client``, the read client by default, end in ``outcome``: raised if an exception."""
-    session_get = getattr(backend, client).session.get
-    match outcome:
-        case BaseException():
-            session_get.side_effect = outcome
-        case _:
-            session_get.return_value = outcome
-
-
-def set_delete_read(backend: Backend, outcome: Any) -> None:
-    """Let the read before a delete, which uses the client for writes, end in ``outcome``."""
-    set_read(backend, outcome, "nso")
-
-
-def without_bandwidth(body: Dict[str, Any]) -> Dict[str, Any]:
-    """Return ``body`` of a service without its bandwidth, an optional leaf."""
-    (entry,) = body["nsi-circuit:nsi-circuit"]
-    return {"nsi-circuit:nsi-circuit": [{key: value for key, value in entry.items() if key != "bandwidth"}]}
-
-
-READ_URL = NSO_URL + SERVICE_ENTRY.format(CIRCUIT_ID)
 
 
 def fake_db(circuit_ids: List[str]) -> Any:
@@ -168,6 +86,14 @@ READ_FAILURES = [
     pytest.param(httpx2.Response(200, content="<html>login</html>", request=REQUEST), id="html-answer"),
     pytest.param(httpx2.Response(200, content=b"", request=REQUEST), id="empty-answer"),
 ]
+OTHER_ROUTES = [
+    pytest.param(service_body(src_port_id="port-x"), id="other-source-port"),
+    pytest.param(service_body(src_vlan=11), id="other-source-vlan"),
+    pytest.param(service_body(dst_port_id="port-x"), id="other-destination-port"),
+    pytest.param(service_body(dst_vlan=21), id="other-destination-vlan"),
+    pytest.param(without_bandwidth(service_body(src_port_id="port-x")), id="other-route-and-no-bandwidth"),
+]
+"""Bodies of a service that has the circuit id of ``CALL_ARGS`` but another route."""
 
 
 @pytest.mark.parametrize(
@@ -280,10 +206,7 @@ def test_activate_keeps_a_service_that_is_in_nso(failure: Exception) -> None:
 @pytest.mark.parametrize(
     "body",
     [
-        pytest.param(service_body(src_port_id="port-x"), id="other-source-port"),
-        pytest.param(service_body(src_vlan=11), id="other-source-vlan"),
-        pytest.param(service_body(dst_port_id="port-x"), id="other-destination-port"),
-        pytest.param(service_body(dst_vlan=21), id="other-destination-vlan"),
+        *OTHER_ROUTES,
         pytest.param(service_body(bandwidth=1000), id="other-bandwidth"),
         pytest.param(without_bandwidth(service_body()), id="no-bandwidth"),
         pytest.param({}, id="not-a-service"),
@@ -392,44 +315,28 @@ def test_primitive_of_a_service_that_went_after_the_read_succeeds(primitive: str
     assert "service not in NSO, nothing to delete" in events(logs)
 
 
-@pytest.mark.parametrize(
-    "primitive, fails",
-    [
-        pytest.param("terminate", False, id="terminate-leaves-it-alone"),
-        pytest.param("deactivate", True, id="deactivate-fails"),
-    ],
-)
-@pytest.mark.parametrize(
-    "body",
-    [
-        pytest.param(service_body(src_port_id="port-x"), id="other-source-port"),
-        pytest.param(service_body(src_vlan=11), id="other-source-vlan"),
-        pytest.param(service_body(dst_port_id="port-x"), id="other-destination-port"),
-        pytest.param(service_body(dst_vlan=21), id="other-destination-vlan"),
-        pytest.param(without_bandwidth(service_body(src_port_id="port-x")), id="other-route-and-no-bandwidth"),
-    ],
-)
-def test_primitive_does_not_delete_the_service_of_another_connection(
-    primitive: str, fails: bool, body: Dict[str, Any]
-) -> None:
-    """A service with the id but another route is not ours: a terminate is done, a deactivate fails, as it would lie."""
+@pytest.mark.parametrize("body", OTHER_ROUTES)
+def test_terminate_leaves_the_service_of_another_connection_alone(body: Dict[str, Any]) -> None:
+    """A service with the id but another route is not ours: the terminate is done without deleting it."""
     backend = make_backend()
     set_delete_read(backend, service_response(body))
-    outcome = pytest.raises(NsiException) if fails else nullcontext()
-    with structlog.testing.capture_logs() as logs, outcome:
-        assert getattr(backend, primitive)(*CALL_ARGS) is None
+    with structlog.testing.capture_logs() as logs:
+        assert backend.terminate(*CALL_ARGS) is None
     assert NOT_DELETED in events(logs)
     backend.nso.delete.assert_not_called()
 
 
-def test_deactivate_of_the_service_of_another_connection_fails_with_a_reason() -> None:
-    """The requester gets an RM error that says what is wrong, not a confirmation for a circuit that is still up."""
+@pytest.mark.parametrize("body", OTHER_ROUTES)
+def test_deactivate_fails_on_the_service_of_another_connection(body: Dict[str, Any]) -> None:
+    """Confirming would lie about a circuit that is still up: the requester gets an RM error that says why."""
     backend = make_backend()
-    set_delete_read(backend, service_response(service_body(src_port_id="port-x")))
-    with pytest.raises(NsiException) as exc_info:
+    set_delete_read(backend, service_response(body))
+    with structlog.testing.capture_logs() as logs, pytest.raises(NsiException) as exc_info:
         backend.deactivate(*CALL_ARGS)
     assert exc_info.value.nsi_error is GenericRmError
     assert "other ports or VLANs" in exc_info.value.extra_info
+    assert NOT_DELETED in events(logs)
+    backend.nso.delete.assert_not_called()
 
 
 @DELETING_PRIMITIVES
@@ -516,17 +423,6 @@ def test_primitive_without_circuit_id_does_not_contact_nso(primitive: str, circu
     backend.nso_query.session.get.assert_not_called()
 
 
-def test_terminate_can_be_retried_after_a_failed_delete() -> None:
-    """A delete that failed after NSO carried it out leaves a retry that finds the service gone and succeeds."""
-    backend = make_backend()
-    backend.nso.session.get.side_effect = [service_response(), NO_SUCH_SERVICE]
-    backend.nso.delete.side_effect = httpx2.ReadTimeout("timed out")
-    with pytest.raises(NsiException):
-        backend.terminate(*CALL_ARGS)
-    assert backend.terminate(*CALL_ARGS) is None
-    assert backend.nso.delete.call_count == 1
-
-
 @pytest.mark.parametrize(
     "answer, expected",
     [
@@ -552,9 +448,7 @@ def test_health_check_follows_the_service(answer: httpx2.Response, expected: boo
             [True, True, True, True, True, False],
             id="a-hit-resets-the-count",
         ),
-        pytest.param(
-            [NO_SUCH_SERVICE] * 3 + [NO_SUCH_SERVICE], [True, True, False, True], id="count-restarts-after-unhealthy"
-        ),
+        pytest.param([NO_SUCH_SERVICE] * 4, [True, True, False, True], id="count-restarts-after-unhealthy"),
     ],
 )
 def test_health_check_needs_misses_in_a_row_before_unhealthy(

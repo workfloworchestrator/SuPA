@@ -56,9 +56,9 @@ def _shorten(reason: str) -> str:
     return reason if len(reason) <= MAX_REASON_LENGTH else f"{reason[: MAX_REASON_LENGTH - 3]}..."
 
 
-def _is_restconf_answer(response: httpx2.Response) -> bool:
-    """Tell whether NSO itself gave ``response``, not a proxy or ingress in front of it."""
-    return response.headers.get("content-type", "").startswith(RESTCONF_MEDIA_TYPE)
+def _is_gone(response: httpx2.Response) -> bool:
+    """Tell whether NSO itself answers that the entry does not exist, not a proxy or ingress in front of it."""
+    return response.status_code == 404 and response.headers.get("content-type", "").startswith(RESTCONF_MEDIA_TYPE)
 
 
 def _answer_lost(failure: NsiException) -> bool:
@@ -205,36 +205,33 @@ class Backend(BaseBackend):
 
         self._call("cannot create service", lambda: self.nso.post(path="/tailf-ncs:services/", payload=payload))
 
-    def _read_service(self, client: NSOClient, circuit_id: str) -> Optional[YangData]:
-        """Read the service of ``circuit_id``; ``None`` when NSO answers that it has no such service.
+    def _get_service(self, client: NSOClient, circuit_id: str) -> Optional[YangData]:
+        """Read the service of ``circuit_id`` with ``client``; ``None`` when NSO says it has no such service.
 
-        NSOClient.get returns ``None`` for any 404, one from an ingress or proxy included, and a service that is
-        taken for gone ends its connection. So this reads with the session of the client and accepts only a 404
-        that is a RESTCONF answer. Anything else that is not a success raises.
+        ``NSOClient.get`` returns ``None`` for any 404, an ingress's included, and a service taken for gone ends its
+        connection. So this reads with the session of the client and accepts only a 404 from NSO itself.
         """
-        url = client.nso_url + SERVICE_ENTRY.format(quote(circuit_id, safe=""))
-        response = client.session.get(url)
-        self.log.debug("NSO Query", method="GET", url=url, status_code=response.status_code)
-        if response.is_success:
-            return response.json()  # type: ignore[no-any-return]
-        if response.status_code == 404 and _is_restconf_answer(response):
-            return None
-        raise RestConfError(response)
 
-    def _get_service(self, circuit_id: str, client: Optional[NSOClient] = None) -> Optional[YangData]:
-        """Read the service of ``circuit_id``, with the read client unless ``client`` is given."""
-        reader = self.nso_query if client is None else client
-        return self._call("cannot get service", lambda: self._read_service(reader, circuit_id))
+        def read() -> Optional[YangData]:
+            url = client.nso_url + SERVICE_ENTRY.format(quote(circuit_id, safe=""))
+            response = client.session.get(url)
+            self.log.debug("NSO Query", method="GET", url=url, status_code=response.status_code)
+            if response.is_success:
+                return response.json()  # type: ignore[no-any-return]
+            if _is_gone(response):
+                return None
+            raise RestConfError(response)
+
+        return self._call("cannot get service", read)
 
     def _service_kept(self, circuit_id: str, route: Route, bandwidth: int, failure: NsiException) -> bool:
         """Tell whether the service is in NSO although creating it failed.
 
-        Only a service with the requested route and bandwidth is kept. One with another is not ours, an id that is
-        used twice for instance, and adopting it would let a terminate delete it. An NSO that cannot be asked counts
-        as no; the log then says that the service may exist.
+        Only a service with the requested route and bandwidth is kept: adopting another, an id used twice for
+        instance, would let a terminate delete it.
         """
         try:
-            service = self._get_service(circuit_id)
+            service = self._get_service(self.nso_query, circuit_id)
         except NsiException:  # logged by _call
             self._warn_service_may_exist()
             return False
@@ -273,25 +270,23 @@ class Backend(BaseBackend):
             self._last_circuit_number = max(numbers) + 1 if numbers else self.backend_settings.nso_circuit_id_start
             return f"{prefix}{self._last_circuit_number}"
 
-    def _service_delete(self, circuit_id: str, route: Route, *, leave_foreign: bool) -> None:
-        """Delete the service of ``circuit_id``, if it has the route of the connection.
+    def _service_delete(self, circuit_id: str, route: Route) -> bool:
+        """Delete the service of ``circuit_id``; return ``False`` and leave it if it has another route than ``route``.
 
-        A service with another route is not ours, as when an id is used twice. It is left alone if ``leave_foreign``,
-        and otherwise the delete fails, as a deactivate that confirms leaves the circuit up. The bandwidth is not
-        compared: a bandwidth change of an active connection never reaches NSO, as no backend implements ``modify``,
-        so the connection can hold another bandwidth than its own service. A service whose route cannot be read is
-        deleted, as there is nothing to compare. The service is read with the client for writes: a read that times
-        out too soon would fail a deactivate for good. Without a circuit id there is nothing to delete.
+        A service that is not in NSO counts as deleted. One with another route is not ours, an id used twice for
+        instance. The bandwidth is not compared: ``nso`` does not implement ``modify``, so a bandwidth change of an
+        active connection never reaches NSO. The read uses the client for writes: one that times out too soon would
+        fail a deactivate for good.
         """
         if not circuit_id:
             self.log.info("Connection has no circuit id, nothing to delete")
-            return
+            return True
         self.log.info("Delete service in NSO")
         self._missed.pop(circuit_id, None)
-        service = self._get_service(circuit_id, self.nso)
+        service = self._get_service(self.nso, circuit_id)
         if service is None:
             self.log.info("service not in NSO, nothing to delete")
-            return
+            return True
         found = _service_ends(service)
         if found is None:
             self.log.warning("cannot tell whose service this is, deleting it")
@@ -299,19 +294,17 @@ class Backend(BaseBackend):
             self.log.warning(
                 "the circuit id is in use in NSO by another service, not deleting", found=found[0], requested=route
             )
-            if leave_foreign:
-                return
-            raise NsiException(GenericRmError, "the service in NSO has other ports or VLANs than the connection")
+            return False
+        self._call("cannot delete service", lambda: self._delete_entry(circuit_id))
+        return True
 
-        def delete() -> None:
-            try:
-                self.nso.delete(SERVICE_ENTRY, circuit_id)
-            except NotFoundError as exc:
-                if not _is_restconf_answer(exc.response):  # a 404 of a proxy says nothing about the service
-                    raise
-                self.log.info("service not in NSO, nothing to delete")  # gone since the read
-
-        self._call("cannot delete service", delete)
+    def _delete_entry(self, circuit_id: str) -> None:
+        try:
+            self.nso.delete(SERVICE_ENTRY, circuit_id)
+        except NotFoundError as exc:
+            if not _is_gone(exc.response):  # a 404 of a proxy says nothing about the service
+                raise
+            self.log.info("service not in NSO, nothing to delete")  # gone since the read
 
     def _get_topology(self) -> List[STP]:
         self.log.info("Get topology from NSO")
@@ -423,11 +416,9 @@ class Backend(BaseBackend):
     ) -> Optional[str]:
         """Deactivate resources in NRM.
 
-        A service that is not in NSO counts as deactivated, so a deactivate that runs again after a restart, or for a
-        service that was removed by hand, succeeds. A service with another route than the connection fails the
-        deactivate: it was not ours, or NSO shows it in a form we do not recognise, and confirming would leave the
-        circuit up. A delete that fails is not repeated: ``DeactivateFailed`` is final, and a later terminate removes
-        the service.
+        A service that is not in NSO counts as deactivated, so a deactivate that runs again after a restart succeeds.
+        One with another route fails it, as confirming would leave that circuit up. A failed delete is not repeated:
+        ``DeactivateFailed`` is final, and a later terminate removes the service.
         """
         with bound_contextvars(primitive="deactivate", circuit_id=circuit_id, connection_id=str(connection_id)):
             self.log.debug(
@@ -438,7 +429,8 @@ class Backend(BaseBackend):
                 dst_port_id=dst_port_id,
                 dst_vlan=dst_vlan,
             )
-            self._service_delete(circuit_id, (src_port_id, src_vlan, dst_port_id, dst_vlan), leave_foreign=False)
+            if not self._service_delete(circuit_id, (src_port_id, src_vlan, dst_port_id, dst_vlan)):
+                raise NsiException(GenericRmError, "the service in NSO has other ports or VLANs than the connection")
             return None
 
     def health_check(
@@ -461,7 +453,7 @@ class Backend(BaseBackend):
         with bound_contextvars(primitive="health_check", circuit_id=circuit_id, connection_id=str(connection_id)):
             if not circuit_id:
                 raise NsiException(GenericRmError, "connection has no circuit id")
-            if self._get_service(circuit_id) is not None:
+            if self._get_service(self.nso_query, circuit_id) is not None:
                 self._missed.pop(circuit_id, None)
                 self.log.debug("healthy")
                 return True
@@ -486,14 +478,13 @@ class Backend(BaseBackend):
     ) -> Optional[str]:
         """Terminate resources in NRM.
 
-        Delete the service, whatever the data plane state: a service that a failed activate or deactivate left in NSO
-        goes here, where a failure leaves the reservation ``Terminating`` and can be retried, see the terminate
-        contract in CLAUDE.md. A service that is not in NSO counts as deleted, so it is idempotent. A service of
-        another connection that has the same id is left alone. The circuit id is set at provision, so without one
-        the connection never had a service.
+        Delete the service whatever the data plane state, so one that a failed activate or deactivate left in NSO goes
+        too; a failure leaves the reservation ``Terminating`` for a retry, see the terminate contract in CLAUDE.md. A
+        service that is not in NSO counts as deleted, and one with another route is left alone. The circuit id is set
+        at provision, so without one the connection never had a service.
         """
         with bound_contextvars(primitive="terminate", circuit_id=circuit_id, connection_id=str(connection_id)):
-            self._service_delete(circuit_id, (src_port_id, src_vlan, dst_port_id, dst_vlan), leave_foreign=True)
+            self._service_delete(circuit_id, (src_port_id, src_vlan, dst_port_id, dst_vlan))
             return None
 
     def topology(self) -> List[STP]:

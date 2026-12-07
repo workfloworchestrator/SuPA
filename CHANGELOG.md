@@ -19,17 +19,15 @@ and base-image updates are not listed, except for security fixes.
 
 - nso: a failure of NSO, a timeout included, is logged and raised as `GenericRmError` (00800), not
   `GenericInternalError` (00500). The reason is shortened to 200 characters.
-- nso: `terminate` deletes the service of the connection, whatever the data plane state, and a service that is
-  not in NSO counts as deleted. A failed delete leaves the reservation `Terminating` for a retry, where
-  `deactivate` ends in the final `DeactivateFailed`, and a service that a failed activate or deactivate left
-  behind is removed. A connection without circuit id, which provision allocates, does not contact NSO.
-  `terminate` and `deactivate` read the service first, with the client for writes. A service with another
-  route, an id used twice, is left alone by `terminate` and fails `deactivate`; the bandwidth is not compared,
-  as a bandwidth change of an active connection never reaches NSO. Without a circuit id they do not contact NSO
-  and the health check fails.
-- nso: deactivate of a service that NSO says it does not have succeeds, so a deactivate that runs again after a
-  restart, or for a service removed by hand, works. A 404 that does not come from NSO, such as one of an
-  ingress, is a failure.
+- nso: `terminate` deletes the service of the connection whatever the data plane state, so one that a failed
+  activate or deactivate left behind is removed. A failed delete leaves the reservation `Terminating` for a
+  retry, where `deactivate` ends in the final `DeactivateFailed`. Both read the service first, with the client
+  for writes; one with another route, an id used twice, is left alone by `terminate` and fails `deactivate`. The
+  bandwidth is not compared, as a bandwidth change of an active connection never reaches NSO. A connection
+  without circuit id, which provision allocates, does not contact NSO.
+- nso: a service that NSO says it does not have counts as deleted, so a `deactivate` or `terminate` that runs
+  again after a restart, or for a service removed by hand, succeeds. A 404 that does not come from NSO, such as
+  one of an ingress, is a failure.
 
 ### Fixed
 
