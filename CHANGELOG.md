@@ -9,8 +9,9 @@ and base-image updates are not listed, except for security fixes.
 
 ### Added
 
-- nso: `health_check`. A connection whose service is gone from NSO ends, as it does for wfo; an error reading
-  NSO, a 404 that does not come from NSO included, leaves it as it is.
+- nso: `health_check`. A connection whose service is gone from NSO ends, as it does for wfo, after
+  `nso_health_check_misses` (default 3) checks in a row; an error reading NSO, a 404 that does not come from
+  NSO included, leaves it as it is.
 - nso: `nso_query_timeout` setting (default 12 s) for reading one service, with its own client so that the
   health check does not wait as long as a commit.
 
@@ -22,6 +23,10 @@ and base-image updates are not listed, except for security fixes.
   not in NSO counts as deleted. A failed delete leaves the reservation `Terminating` for a retry, where
   `deactivate` ends in the final `DeactivateFailed`, and a service that a failed activate or deactivate left
   behind is removed. A connection without circuit id, which provision allocates, does not contact NSO.
+  `terminate` and `deactivate` read the service first, with the client for writes. A service with another
+  route, an id used twice, is left alone by `terminate` and fails `deactivate`; the bandwidth is not compared,
+  as a bandwidth change of an active connection never reaches NSO. Without a circuit id they do not contact NSO
+  and the health check fails.
 - nso: deactivate of a service that NSO says it does not have succeeds, so a deactivate that runs again after a
   restart, or for a service removed by hand, works. A 404 that does not come from NSO, such as one of an
   ingress, is a failure.
