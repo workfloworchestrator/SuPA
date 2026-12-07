@@ -6,6 +6,7 @@ from uuid import UUID
 import httpx2
 import pytest
 from sqlalchemy import update
+from statemachine import State
 
 import tests.shared.state_machine as state_machine
 from supa.connection.fsm import DataPlaneStateMachine
@@ -51,7 +52,7 @@ def circuit(connection_id: UUID, connection: None) -> Generator[Ends, None, None
     yield ends
 
 
-def set_data_plane_state(connection_id: UUID, state: DataPlaneStateMachine.State) -> None:
+def set_data_plane_state(connection_id: UUID, state: State) -> None:
     """Put the data plane of the reservation in ``state``, as an earlier job would have left it."""
     from supa.db.session import db_session
 
@@ -107,7 +108,7 @@ def test_terminate_removes_a_service_that_a_failed_job_left_behind(
     circuit: Ends,
     terminating: None,
     get_stub: None,
-    state: DataPlaneStateMachine.State,
+    state: State,
 ) -> None:
     """Whatever the data plane state, terminate deletes the service, so one a failed job left in NSO is removed."""
     set_data_plane_state(connection_id, state)
