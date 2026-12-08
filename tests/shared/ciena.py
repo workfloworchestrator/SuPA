@@ -5,6 +5,7 @@ tests can follow what a sequence of requests leaves behind, which a mock that re
 """
 
 from copy import deepcopy
+from itertools import chain
 from threading import RLock
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
@@ -56,6 +57,9 @@ def new_backend(session: Any) -> Backend:
     backend._settings = BackendSettings(host="device.test", port=830, username="supa", password="secret")  # noqa: S106
     backend._manager = session
     backend._lock = RLock()
+    backend._patient = False
+    backend._missed = {}
+    backend._health_read = None
     return backend
 
 
@@ -157,6 +161,11 @@ class FakeDevice:
                 **{"fd-name": fd, "logical-port": port, "classifier-list": f"CL-{port}-{vlan}"},
             )
         return fd
+
+    def clear(self) -> None:
+        """Remove every object, as if the device was reset."""
+        for table in chain(self.running.values(), self.candidate.values()):
+            table.clear()
 
     def left(self) -> Dict[str, List[str]]:
         """Return the names of the objects in the running datastore, per table, without the empty tables."""

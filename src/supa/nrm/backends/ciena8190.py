@@ -1,18 +1,22 @@
 # Contributed by Andrew Lytvynov (CANARIE Inc.), 2025
 import logging
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from functools import wraps
 from itertools import groupby
 from operator import itemgetter
 from threading import RLock, Thread
-from typing import Any, Callable, Concatenate, Generator, Optional
+from time import monotonic
+from typing import Any, Callable, Concatenate, Generator, Iterable, Optional
 from uuid import UUID, uuid4
 
 import xmltodict
 from ncclient import manager
 from ncclient.operations import RPCError
+from pydantic import PositiveInt
 from pydantic_settings import BaseSettings
+from structlog.contextvars import bound_contextvars
 
+from supa import settings
 from supa.connection.error import GenericRmError
 from supa.job.shared import NsiException
 from supa.nrm.backend import STP, BaseBackend
@@ -31,6 +35,7 @@ class BackendSettings(BaseSettings):
     password: str = ""
     rpc_timeout: float = 60.0  # seconds to wait for the answer to a request that changes the device, a commit included
     read_timeout: float = 12.0  # seconds to wait for the answer to a read or a discard, which are quick
+    health_check_misses: PositiveInt = 3  # consecutive health checks that find the circuit down before it is unhealthy
 
 
 class Ciena8190:
@@ -235,6 +240,11 @@ class Ciena8190:
 
 
 CONNECT_TIMEOUT = 5  # seconds to wait for the SSH connection to the device
+HEALTH_LOCK_TIMEOUT = 5  # seconds a health check waits for a primitive that is using the device
+HEALTH_READ_AGE = 10  # seconds the tables that a health check read serve the other health checks, at most
+
+type Tables = tuple[dict, dict, dict]
+"""The classifiers, flow points and forwarding domains of the device, by name."""
 
 
 def _serialized[**P, R](method: Callable[Concatenate["Backend", P], R]) -> Callable[Concatenate["Backend", P], R]:
@@ -242,13 +252,17 @@ def _serialized[**P, R](method: Callable[Concatenate["Backend", P], R]) -> Calla
 
     All threads share one NETCONF session and one candidate datastore. The edits, validate and commit of one
     connection must not interleave with those of another: the discard after a failed edit would drop the
-    pending edits of the other, and its commit would then succeed without them.
+    pending edits of the other, and its commit would then succeed without them. What the health checks read
+    before is out of date after a primitive.
     """
 
     @wraps(method)
     def wrapper(self: "Backend", *args: P.args, **kwargs: P.kwargs) -> R:
         with self._lock:
-            return method(self, *args, **kwargs)
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self._health_read = None
 
     return wrapper
 
@@ -323,6 +337,31 @@ def _changed_forwarding_domain(
     )
 
 
+def _created_objects(
+    before: Tables, after: Tables, names: tuple[str, str, str]
+) -> tuple[list[str], list[str], list[str]]:
+    """Return the flow points, forwarding domains and classifiers of ``activate`` that only ``after`` has.
+
+    ``names`` are those of the forwarding domain and of the two ends, and ``before`` and ``after`` the classifiers,
+    flow points and forwarding domains of the device. A classifier that a flow point of someone else uses is not
+    ours to remove.
+    """
+    forwarding_domain, *ends = names
+    classifiers_before, fps_before, fds_before = before
+    classifiers_after, fps_after, fds_after = after
+    taken = {name for fp in fps_after.values() if fp["name"] not in ends for name in fp["classifiers"]}
+    return (
+        sorted((set(ends) & fps_after.keys()) - fps_before.keys()),
+        [forwarding_domain] if forwarding_domain in fds_after.keys() - fds_before.keys() else [],
+        sorted((set(ends) & classifiers_after.keys()) - classifiers_before.keys() - taken),
+    )
+
+
+def _is_up(circuit: dict, fps: dict) -> bool:
+    """Return whether a circuit that ``_find_circuit`` found has both flow points, and both are enabled."""
+    return len(circuit["flow_points"]) == 2 and all(fps[name]["admin_state"] for name in circuit["flow_points"])
+
+
 class Backend(BaseBackend):
     """Ciena 8190 (SAOS 10.x) NRM backend."""
 
@@ -359,6 +398,9 @@ class Backend(BaseBackend):
         self.log.info("Read backend properties", path=str(env_file))
         self._manager: Optional[Any] = None
         self._lock = RLock()
+        self._patient = False  # reads wait as long as a commit, set only with the lock held, see _patient_reads
+        self._missed: dict[str, int] = {}  # per circuit id, the health checks in a row that found the circuit down
+        self._health_read: Optional[tuple[float, Tables | NsiException]] = None  # when the tables were read, and them
 
     def _get_ports(self) -> dict:
         """Get a mapping of ports to STP IDs and VLAN ranges, read from the topology on every call.
@@ -455,7 +497,7 @@ class Backend(BaseBackend):
         included, leaves it in doubt, so it is dropped and the next call opens a new one.
         """
         session = self._get_manager()
-        quick = operation in ("get", "discard_changes")  # a short table, and nothing to undo
+        quick = operation in ("get", "discard_changes") and not self._patient  # a short table, nothing to undo
         session.timeout = self._settings.read_timeout if quick else self._settings.rpc_timeout
         try:
             return getattr(session, operation)(*args, **kwargs)
@@ -465,6 +507,18 @@ class Backend(BaseBackend):
             self._drop_session(session)
             raise
 
+    @contextmanager
+    def _patient_reads(self) -> Generator[None, None, None]:
+        """Let the reads and discards wait as long as a commit, with the device lock held.
+
+        A commit that timed out may still be running on the device, and the next request has to wait for it.
+        """
+        self._patient = True
+        try:
+            yield
+        finally:
+            self._patient = False
+
     def _drop_session(self, session: Any) -> None:
         """Forget a session that may be dead, and close it in the background."""
         if self._manager is session:
@@ -472,11 +526,11 @@ class Backend(BaseBackend):
         self.log.warning("Dropped the device session, the next call opens a new one")
         Thread(target=_close_quietly, args=(session,), daemon=True).start()
 
-    def _read_tables(self) -> tuple[dict, dict, dict]:
+    def _read_tables(self) -> Tables:
         """Read the classifiers, flow points and forwarding domains of the device."""
         return self._parse_classifiers(), self._parse_flow_points(), self._parse_forwarding_domains()
 
-    def _read_device(self) -> tuple[dict, dict, dict]:
+    def _read_device(self) -> Tables:
         """Read the tables of the device. A session that died while idle shows up here, and is replaced once.
 
         Every primitive starts with it, so that happens before anything is written.
@@ -728,14 +782,20 @@ class Backend(BaseBackend):
         }
 
     def _get_circuit(self, src_port_id: str, src_vlan: int, dst_port_id: str, dst_vlan: int) -> Optional[dict]:
-        """Get what the device holds of the circuit between two ends, or None.
+        """Read the device and find the circuit between two ends in it, see ``_find_circuit``."""
+        return self._find_circuit(self._read_device(), src_port_id, src_vlan, dst_port_id, dst_vlan)
+
+    def _find_circuit(
+        self, tables: Tables, src_port_id: str, src_vlan: int, dst_port_id: str, dst_vlan: int
+    ) -> Optional[dict]:
+        """Find what the tables of the device hold of the circuit between two ends, or None.
 
         The forwarding domain with a flow point at each end is the circuit, whatever its name. One that was deleted
         in part is found by the name ``activate`` gave it, and so are the classifiers of its flow points that are
         gone. Anything else is someone else's and left alone, but a forwarding domain that connects the two ends or
         has that name without being a circuit as ``activate`` creates it was changed: that raises, as None would
-        report a circuit that is still there as gone. Of the classifiers only those that no other flow point uses
-        are returned, as the device refuses to delete one that is in use.
+        report a circuit that is still there as gone. Classifiers that another flow point uses are left out: they are
+        not the circuit's to delete.
 
         Return Example:
           {
@@ -744,7 +804,7 @@ class Backend(BaseBackend):
             'classifiers': {'opennsa-AMST1-111', 'opennsa-NYCN1-111'}
           }
         """
-        classifiers, fps, fds = self._read_device()
+        classifiers, fps, fds = tables
         by_fd = {fd: list(group) for fd, group in groupby(sorted(fps.values(), key=itemgetter("fd")), itemgetter("fd"))}
         members = {fd: by_fd.get(fd, []) for fd in fds}
         fd_ends = {fd: {_flow_point_end(fp, classifiers) for fp in group} for fd, group in members.items()}
@@ -781,46 +841,44 @@ class Backend(BaseBackend):
         dst_vlan: int,
         circuit_id: str,
     ) -> str:
-        """Activate resources on the device."""
+        """Activate resources on the device.
+
+        Whole and enabled on the device already is the result of an earlier ``activate`` whose answer was lost, or
+        that ``ActivateJob.recover`` runs again after a restart: that needs no edit, and gets a new circuit id,
+        as ``connections.circuit_id`` is unique. A failure that leaves the circuit on the device, a commit that
+        timed out but landed, is no failure, see the activate contract. Any other failure removes what this
+        activate created, never what was there before, and raises. A device that cannot be read afterwards
+        may hold the circuit: that is logged, and the circuit stays.
+        """
         if not src_vlan == dst_vlan:
             raise NsiException(GenericRmError, "VLANs must match")
 
-        _src_stp, _dst_stp = self._get_stp_ids(src_port_id, src_vlan, dst_port_id, dst_vlan)
-        forwarding_domain = _forwarding_domain_name(_src_stp, _dst_stp, src_vlan, dst_vlan)
-        src_classifier = src_flow_point = _object_name(_src_stp, src_vlan)
-        dst_classifier = dst_flow_point = _object_name(_dst_stp, dst_vlan)
+        src_stp, dst_stp = self._get_stp_ids(src_port_id, src_vlan, dst_port_id, dst_vlan)
+        names = (
+            _forwarding_domain_name(src_stp, dst_stp, src_vlan, dst_vlan),
+            _object_name(src_stp, src_vlan),
+            _object_name(dst_stp, dst_vlan),
+        )
 
         # A session that died while idle must not fail the first edit: that ends in the final ActivateFailed
-        self._read_device()
-
-        # Create classifiers
-        self._create_classifier(name=src_classifier, vlan=src_vlan)
-        self._create_classifier(name=dst_classifier, vlan=dst_vlan)
-
-        # Create forwarding domain
-        self._create_forwarding_domain(name=forwarding_domain, description=forwarding_domain)
-
-        # Create flow points
-        self._create_flow_point(
-            name=src_flow_point,
-            fd=forwarding_domain,
-            port=src_port_id,
-            classifier=src_classifier,
-            description=src_flow_point,
-        )
-        self._create_flow_point(
-            name=dst_flow_point,
-            fd=forwarding_domain,
-            port=dst_port_id,
-            classifier=dst_classifier,
-            description=dst_flow_point,
-        )
-
-        # Validate configuration
-        self._validate()
-
-        # Commit configuration
-        self._commit()
+        before = self._read_device()
+        circuit = self._find_circuit(before, src_port_id, src_vlan, dst_port_id, dst_vlan)
+        if circuit is not None and _is_up(circuit, before[1]):
+            self.log.warning(
+                "The circuit is already on the device, nothing to create",
+                src_port_id=src_port_id,
+                dst_port_id=dst_port_id,
+                src_vlan=src_vlan,
+                dst_vlan=dst_vlan,
+            )
+        else:
+            try:
+                self._create_circuit(src_port_id, src_vlan, dst_port_id, dst_vlan, *names)
+            except NsiException as failure:
+                if not self._settle_failed_activate(
+                    failure, before, src_port_id, src_vlan, dst_port_id, dst_vlan, names
+                ):
+                    raise
 
         # Report success
         circuit_id = str(uuid4())
@@ -833,6 +891,87 @@ class Backend(BaseBackend):
             circuit_id=circuit_id,
         )
         return circuit_id
+
+    def _create_circuit(
+        self,
+        src_port_id: str,
+        src_vlan: int,
+        dst_port_id: str,
+        dst_vlan: int,
+        forwarding_domain: str,
+        src_name: str,
+        dst_name: str,
+    ) -> None:
+        """Create the objects of a circuit and commit. The flow points and classifiers of an end share their name."""
+        # Create classifiers
+        self._create_classifier(name=src_name, vlan=src_vlan)
+        self._create_classifier(name=dst_name, vlan=dst_vlan)
+
+        # Create forwarding domain
+        self._create_forwarding_domain(name=forwarding_domain, description=forwarding_domain)
+
+        # Create flow points
+        self._create_flow_point(
+            name=src_name, fd=forwarding_domain, port=src_port_id, classifier=src_name, description=src_name
+        )
+        self._create_flow_point(
+            name=dst_name, fd=forwarding_domain, port=dst_port_id, classifier=dst_name, description=dst_name
+        )
+
+        # Validate configuration
+        self._validate()
+
+        # Commit configuration
+        self._commit()
+
+    def _settle_failed_activate(
+        self,
+        failure: NsiException,
+        before: Tables,
+        src_port_id: str,
+        src_vlan: int,
+        dst_port_id: str,
+        dst_vlan: int,
+        names: tuple[str, str, str],
+    ) -> bool:
+        """Read the device again after a failed ``activate``: return True if it holds the circuit, else clean up.
+
+        The read waits as long as a commit, as one that timed out may still be running. What is removed is only
+        what ``before``, the tables from before the first edit, did not have, and no classifier that another flow
+        point uses.
+        """
+        try:
+            with self._patient_reads():
+                after = self._read_device()
+                circuit = self._find_circuit(after, src_port_id, src_vlan, dst_port_id, dst_vlan)
+        except NsiException as e:
+            self.log.warning(
+                "The circuit may exist on the device, its state after the failure is unknown",
+                src_port_id=src_port_id,
+                dst_port_id=dst_port_id,
+                src_vlan=src_vlan,
+                dst_vlan=dst_vlan,
+                reason=str(e),
+            )
+            return False
+        if circuit is not None and _is_up(circuit, after[1]):
+            self.log.warning("Activate failed but the circuit is on the device, so it is active", reason=str(failure))
+            return True
+        created = _created_objects(before, after, names)
+        if any(created):
+            self.log.warning("Removing what the failed activate created", objects=created)
+            try:
+                self._remove(*created)
+            except NsiException as e:
+                self.log.warning(
+                    "The circuit may exist on the device, what the failed activate created was not removed",
+                    src_port_id=src_port_id,
+                    dst_port_id=dst_port_id,
+                    src_vlan=src_vlan,
+                    dst_vlan=dst_vlan,
+                    reason=str(e),
+                )
+        return False
 
     @_serialized
     def deactivate(
@@ -851,6 +990,7 @@ class Backend(BaseBackend):
         deactivate that follows a terminate, which deleted the circuit. A device that cannot be read is
         not the same as a circuit that is not there: that fails.
         """
+        self._missed.pop(circuit_id, None)
         self.log.info(
             "Lookup for the link to deactivate",
             src_port_id=src_port_id,
@@ -888,6 +1028,83 @@ class Backend(BaseBackend):
             circuit_id=circuit_id,
         )
 
+    def health_check(
+        self,
+        connection_id: UUID,
+        bandwidth: int,
+        src_port_id: str,
+        src_vlan: int,
+        dst_port_id: str,
+        dst_vlan: int,
+        circuit_id: str,
+    ) -> bool:
+        """Check that the device holds the circuit, whole and with both flow points enabled.
+
+        Unhealthy ends the connection for good, so only ``health_check_misses`` checks in a row that find the
+        circuit down say so. A device that cannot be read or is busy, and a circuit that someone changed, raise:
+        that is no answer, so it neither counts as a miss nor resets the count. The checks of one round share one
+        read of the device, see ``_health_tables``.
+        """
+        with bound_contextvars(primitive="health_check", circuit_id=circuit_id, connection_id=str(connection_id)):
+            if not circuit_id:
+                raise NsiException(GenericRmError, "connection has no circuit id")
+            tables = self._health_tables()
+            circuit = self._find_circuit(tables, src_port_id, src_vlan, dst_port_id, dst_vlan)
+            if circuit is not None and _is_up(circuit, tables[1]):
+                self._missed.pop(circuit_id, None)
+                self.log.debug("healthy")
+                return True
+            misses = self._missed[circuit_id] = self._missed.get(circuit_id, 0) + 1
+            needed = self._settings.health_check_misses
+            if misses < needed:
+                self.log.warning(
+                    "circuit is down on the device, waiting for confirmation", misses=misses, needed=needed
+                )
+                return True
+            self._missed.pop(circuit_id, None)
+            self.log.warning("circuit is down on the device, unhealthy", misses=misses)
+            return False
+
+    def _health_tables(self) -> Tables:
+        """Return the tables of the device for a health check, reading them when the last read is too old.
+
+        The health checks of a round come one after the other: one read serves them all, for at most
+        ``HEALTH_READ_AGE`` seconds and half the interval between rounds, so that two rounds never share one. A
+        failed read is kept too, or a device that does not answer would be asked once per connection.
+        """
+        cached = self._health_read
+        if cached is None or monotonic() - cached[0] >= min(
+            HEALTH_READ_AGE, settings.backend_health_check_interval / 2
+        ):
+            outcome = self._read_for_health()
+        else:
+            outcome = cached[1]
+        match outcome:
+            case NsiException() as failure:
+                raise failure
+            case tables:
+                return tables
+
+    def _read_for_health(self) -> Tables | NsiException:
+        """Read the tables of the device when no primitive is using it, and keep the outcome, a failure included.
+
+        Never waits for the lock longer than ``HEALTH_LOCK_TIMEOUT``: the health checks must not hold up. The
+        outcome is kept with the lock held, as a primitive that comes after would find it out of date.
+        """
+        acquired = self._lock.acquire(timeout=HEALTH_LOCK_TIMEOUT)
+        try:
+            try:
+                outcome: Tables | NsiException = (
+                    self._read_device() if acquired else NsiException(GenericRmError, "The device is busy")
+                )
+            except NsiException as failure:
+                outcome = failure
+            self._health_read = (monotonic(), outcome)
+            return outcome
+        finally:
+            if acquired:
+                self._lock.release()
+
     def terminate(
         self,
         connection_id: UUID,
@@ -918,6 +1135,7 @@ class Backend(BaseBackend):
 
         The part of ``terminate`` that uses the device. A connection that never activated does not wait for the lock.
         """
+        self._missed.pop(circuit_id, None)
         self.log.info(
             "Lookup for the link to delete",
             src_port_id=src_port_id,
@@ -944,25 +1162,7 @@ class Backend(BaseBackend):
             circuit=circuit,
         )
 
-        # NOTE: The order of deletion is important for Ciena 8190 devices
-        # especially when using writable running datastore.
-
-        # Delete flow points
-        for fp in circuit["flow_points"]:
-            self._delete_flow_point(name=fp)
-
-        # Delete forwarding domain
-        self._delete_forwarding_domain(name=circuit["fd"])
-
-        # Delete classifiers
-        for classifier in circuit["classifiers"]:
-            self._delete_classifier(name=classifier)
-
-        # Validate configuration
-        self._validate()
-
-        # Commit configuration
-        self._commit()
+        self._remove(circuit["flow_points"], [circuit["fd"]], circuit["classifiers"])
 
         self.log.info(
             "Link Deleted",
@@ -972,6 +1172,31 @@ class Backend(BaseBackend):
             dst_vlan=dst_vlan,
             circuit_id=circuit_id,
         )
+
+    def _remove(
+        self, flow_points: Iterable[str], forwarding_domains: Iterable[str], classifiers: Iterable[str]
+    ) -> None:
+        """Delete these objects and commit, with the device lock held."""
+        # NOTE: The order of deletion is important for Ciena 8190 devices
+        # especially when using writable running datastore.
+
+        # Delete flow points
+        for fp in flow_points:
+            self._delete_flow_point(name=fp)
+
+        # Delete forwarding domains
+        for fd in forwarding_domains:
+            self._delete_forwarding_domain(name=fd)
+
+        # Delete classifiers
+        for classifier in classifiers:
+            self._delete_classifier(name=classifier)
+
+        # Validate configuration
+        self._validate()
+
+        # Commit configuration
+        self._commit()
 
 
 if __name__ == "__main__":
@@ -1021,6 +1246,9 @@ if __name__ == "__main__":
         self.log.info("Read backend properties", path=str(env_file))
         self._manager = None
         self._lock = RLock()
+        self._patient = False
+        self._missed = {}
+        self._health_read = None
 
     Backend.__init__ = __init__  # type: ignore[method-assign]
     backend = Backend()
