@@ -7,8 +7,21 @@ and base-image updates are not listed, except for security fixes.
 
 ## [Unreleased]
 
+### Changed
+
+- The wfo backend waits `wfo_read_timeout` (default 12 s) for a GraphQL query (health check, topology,
+  subscription status) instead of `wfo_write_timeout` (default 18 s). Raise `wfo_read_timeout` for a slow
+  orchestrator.
+
 ### Fixed
 
+- The wfo backend counts a deactivate of a subscription that the orchestrator already terminated as done.
+  A deactivate that runs again after the first terminate finished, after a restart for instance, failed:
+  the orchestrator refuses to terminate a terminated subscription, and `DeactivateFailed` is final.
+- The wfo backend finds the subscription of a completed create workflow when the state names none but the
+  process relates to exactly one, and when a nested `subscription` lacks the id but a bare `subscription_id`
+  is there. A create that names none is logged with its process id and fails the activate; before, such a
+  shape raised `KeyError` or `AttributeError` for a circuit that exists.
 - The health check no longer force ends a connection that was terminated or reached its end time while the
   check ran, and a connection that cannot be force ended no longer stops the check of the others (#623).
 - The health check cancels the scheduled end of a connection it force ends. A scheduled end that still

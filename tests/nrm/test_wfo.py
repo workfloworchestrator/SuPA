@@ -8,7 +8,7 @@ These tests cover the outbound HTTP helpers that the topology refresh depends on
 
 from datetime import datetime
 from itertools import chain, repeat
-from typing import Any, Dict, Generator, List, Optional, Type
+from typing import Any, Callable, Dict, Generator, List, Optional, Type
 from unittest.mock import MagicMock, patch
 from uuid import UUID
 
@@ -358,6 +358,11 @@ def subscriptions_page(subscription_ids: List[str], has_next_page: bool = False)
     )
 
 
+def graphql_status(status: Optional[str]) -> MagicMock:
+    """Build the GraphQL answer for the status of a subscription; ``None`` is a subscription that is not known."""
+    return make_response(200, {"data": {"subscription": None if status is None else {"status": status}}})
+
+
 def test_get_nsi_stp_subscription_ids_filters_on_configured_tags() -> None:
     """``_get_nsi_stp_subscription_ids`` queries GraphQL for active subscriptions with ``stp_tags``."""
     backend = make_backend(oauth2_active=False, stp_tags="MYSTP|MYSTPNL")
@@ -399,6 +404,27 @@ def test_graphql_failure_raises_nsi_exception(post_mock: Dict[str, Any]) -> None
 
 
 @pytest.mark.parametrize(
+    ("send", "wait"),
+    [
+        pytest.param(
+            lambda backend: backend._graphql("query { version }", {}), 5.0, id="graphql-query-waits-read-timeout"
+        ),
+        pytest.param(
+            lambda backend: backend._post_json("http://nrm.test/api/thing", []),
+            50.0,
+            id="other-post-waits-write-timeout",
+        ),
+    ],
+)
+def test_post_waits_for_the_timeout_that_fits_it(send: Callable[[Backend], Any], wait: float) -> None:
+    """A query is a read: raising ``write_timeout`` for the start of a workflow must not slow it down."""
+    backend = make_backend(oauth2_active=False, connect_timeout=2.0, read_timeout=5.0, write_timeout=50.0)
+    with patch("supa.nrm.backends.wfo.post", return_value=make_response(200, {"data": {}})) as mock_post:
+        send(backend)
+    assert mock_post.call_args.kwargs["timeout"] == (2.0, wait)
+
+
+@pytest.mark.parametrize(
     ("status", "expected"),
     [
         pytest.param("ACTIVE", True, id="active"),
@@ -409,7 +435,7 @@ def test_graphql_failure_raises_nsi_exception(post_mock: Dict[str, Any]) -> None
 def test_is_healthy_reflects_subscription_status(status: str, expected: bool) -> None:
     """``_is_healthy`` is ``False`` only for a terminated subscription."""
     backend = make_backend(oauth2_active=False)
-    response = make_response(200, {"data": {"subscription": {"status": status}}})
+    response = graphql_status(status)
     with patch("supa.nrm.backends.wfo.post", return_value=response) as mock_post:
         assert backend._is_healthy("sub-1") is expected
     assert mock_post.call_args.kwargs["json"]["variables"] == {"id": "sub-1"}
@@ -418,7 +444,7 @@ def test_is_healthy_reflects_subscription_status(status: str, expected: bool) ->
 def test_is_healthy_unknown_subscription_raises_nsi_exception() -> None:
     """``_is_healthy`` raises ``NsiException`` when the orchestrator does not know the subscription."""
     backend = make_backend(oauth2_active=False)
-    with patch("supa.nrm.backends.wfo.post", return_value=make_response(200, {"data": {"subscription": None}})):
+    with patch("supa.nrm.backends.wfo.post", return_value=graphql_status(None)):
         with pytest.raises(NsiException):
             backend._is_healthy("sub-1")
 
@@ -790,3 +816,154 @@ def test_activate_survives_failed_poll_while_create_is_in_flight() -> None:
         patch.object(backend, "_get_global_reservation_id", return_value="global reservation id"),
     ):
         assert backend.activate(UUID(int=1), 1000, "port-1", 100, "port-2", 100, "") == "sub-1"
+
+
+@pytest.mark.parametrize(
+    ("info", "subscription_id"),
+    [
+        pytest.param({"current_state": {"subscription": {"subscription_id": "sub-1"}}}, "sub-1", id="nested"),
+        pytest.param({"current_state": {"subscription_id": "sub-1"}}, "sub-1", id="bare"),
+        pytest.param(
+            {"current_state": {"subscription": {"subscription_id": "nested"}, "subscription_id": "bare"}},
+            "nested",
+            id="nested-before-bare",
+        ),
+        pytest.param(
+            {"current_state": {"subscription": {}, "subscription_id": "sub-1"}}, "sub-1", id="nested-without-id-is-bare"
+        ),
+        pytest.param(
+            {"current_state": None, "subscriptions": [{"subscription_id": "sub-1"}]}, "sub-1", id="one-related-no-state"
+        ),
+        pytest.param(
+            {"current_state": {"workflow": "create"}, "subscriptions": [{"subscription_id": "sub-1"}]},
+            "sub-1",
+            id="one-related-state-without-subscription",
+        ),
+        pytest.param(
+            {"current_state": None, "subscriptions": [{"subscription_id": "a"}, {"subscription_id": "b"}]},
+            None,
+            id="two-related-is-ambiguous",
+        ),
+        pytest.param({"current_state": None, "subscriptions": []}, None, id="none-related"),
+        pytest.param({"current_state": None}, None, id="no-state-no-relations"),
+        pytest.param({}, None, id="empty-info"),
+        pytest.param({"current_state": {"subscription": "sub-1"}}, None, id="subscription-is-not-a-dict"),
+        pytest.param({"current_state": {"subscription": {"subscription_id": ""}}}, None, id="empty-id"),
+        pytest.param({"current_state": {"subscription": {"subscription_id": None}}}, None, id="null-id"),
+    ],
+)
+def test_subscription_id_from_a_completed_create(info: Dict[str, Any], subscription_id: Optional[str]) -> None:
+    """The subscription comes from the state, nested or bare, or from the one subscription the process relates to."""
+    assert Backend._subscription_id_from(info) == subscription_id
+
+
+def test_activate_logs_a_completed_create_that_names_no_subscription() -> None:
+    """The circuit exists but SuPA cannot name it: fail, and log the process so that it can be found."""
+    backend = make_backend(oauth2_active=False)
+    with (
+        structlog.testing.capture_logs() as logs,
+        patch("supa.nrm.backends.wfo.get", return_value=process_info("completed", current_state=None)),
+        patch.object(backend, "_workflow_create", return_value={"id": "create"}),
+        patch.object(backend, "_add_note") as mock_add_note,
+    ):
+        with pytest.raises(NsiException) as exc_info:
+            backend.activate(UUID(int=1), 1000, "port-1", 100, "port-2", 100, "")
+    assert exc_info.value.extra_info == "workflow completed without a subscription id"
+    mock_add_note.assert_not_called()
+    assert [log["process_id"] for log in logs if log["log_level"] == "warning"] == ["create"]
+
+
+TERMINATE_STARTED = make_response(200, {"id": "terminate"})
+
+
+def deactivate() -> Optional[str]:
+    """Run ``deactivate`` of connection 1 on circuit ``sub-1``, on a backend that has a terminate workflow."""
+    backend = make_backend(oauth2_active=False, terminate_workflow_name="terminate")
+    circuit_id: Optional[str] = backend.deactivate(UUID(int=1), 1000, "port-1", 100, "port-2", 100, "sub-1")
+    return circuit_id
+
+
+def test_deactivate_of_a_terminated_subscription_succeeds_without_a_workflow() -> None:
+    """The orchestrator refuses to terminate a terminated subscription, so a repeated deactivate must not try."""
+    with (
+        patch("supa.nrm.backends.wfo.post", return_value=graphql_status("TERMINATED")) as mock_post,
+        patch("supa.nrm.backends.wfo.get") as mock_get,
+    ):
+        assert deactivate() is None
+    assert [call.kwargs["url"] for call in mock_post.call_args_list] == ["http://nrm.test/api/graphql"]
+    assert mock_post.call_args.kwargs["json"]["variables"] == {"id": "sub-1"}
+    mock_get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "status_answer",
+    [
+        pytest.param(graphql_status("ACTIVE"), id="active"),
+        pytest.param(graphql_status("PROVISIONING"), id="provisioning"),
+        pytest.param(graphql_status(None), id="unknown-subscription"),
+        pytest.param(make_response(200, {"data": {"subscription": {"status": None}}}), id="status-is-null"),
+        pytest.param(make_response(200, {"data": None}), id="no-data"),
+        pytest.param(make_response(200, {"data": None, "errors": [{"message": "boom"}]}), id="graphql-error"),
+        pytest.param(make_response(500), id="http-error"),
+        pytest.param(ReadTimeout("read timed out"), id="timeout"),
+    ],
+)
+def test_deactivate_terminates_unless_the_subscription_is_known_to_be_terminated(
+    status_answer: MagicMock | Exception,
+) -> None:
+    """A status that is not ``terminated``, or cannot be read, does not stop the terminate workflow."""
+    with (
+        patch("supa.nrm.backends.wfo.post", side_effect=[status_answer, TERMINATE_STARTED]) as mock_post,
+        patch("supa.nrm.backends.wfo.get", return_value=process_info("completed")) as mock_get,
+    ):
+        assert deactivate() is None
+    urls = [call.kwargs["url"] for call in mock_post.call_args_list]
+    assert urls[0] == "http://nrm.test/api/graphql"
+    assert urls[1].startswith("http://nrm.test/api/processes/terminate?")
+    mock_get.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("status_answer", "traceback"),
+    [
+        pytest.param(ReadTimeout("read timed out"), False, id="failed-request-is-logged-by-its-helper"),
+        pytest.param(make_response(200, {"data": None}), True, id="unexpected-error-keeps-its-traceback"),
+    ],
+)
+def test_deactivate_logs_a_status_it_cannot_read(status_answer: MagicMock | Exception, traceback: bool) -> None:
+    """A request that failed is logged once with its reason; any other failure of the read keeps its traceback."""
+    with (
+        structlog.testing.capture_logs() as logs,
+        patch("supa.nrm.backends.wfo.post", side_effect=[status_answer, TERMINATE_STARTED]),
+        patch("supa.nrm.backends.wfo.get", return_value=process_info("completed")),
+    ):
+        deactivate()
+    unreadable = [log for log in logs if log["event"] == "cannot read the subscription status, terminating anyway"]
+    assert [log["exc_info"] for log in unreadable] == [traceback]
+
+
+@pytest.mark.parametrize(
+    ("start_answer", "poll_answer", "reason"),
+    [
+        pytest.param(
+            make_response(400, {"detail": "workflow not valid for this subscription"}),
+            None,
+            "workflow not valid for this subscription",
+            id="start-refused",
+        ),
+        pytest.param(
+            TERMINATE_STARTED, process_info("failed", failed_reason="port in use"), "port in use", id="workflow-failed"
+        ),
+    ],
+)
+def test_deactivate_still_fails_when_the_terminate_workflow_does(
+    start_answer: MagicMock, poll_answer: Optional[MagicMock], reason: str
+) -> None:
+    """Skipping a terminated subscription must not hide a terminate that is refused or fails."""
+    with (
+        patch("supa.nrm.backends.wfo.post", side_effect=[graphql_status("ACTIVE"), start_answer]),
+        patch("supa.nrm.backends.wfo.get", return_value=poll_answer),
+    ):
+        with pytest.raises(NsiException) as exc_info:
+            deactivate()
+    assert exc_info.value.extra_info == reason

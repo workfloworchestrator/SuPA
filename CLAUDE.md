@@ -78,13 +78,17 @@ the same moment can both pass `_find_repeat`; the second then fails to register.
 Once the NRM holds the circuit, a backend's `activate` must return its id and not raise.
 `ActivateFailed` is final and stores no circuit id, and terminate only deactivates `Activated` or
 `AutoEnd`, so a circuit created by a failed activate stays in the NRM until someone removes it by hand.
-`wfo` follows this; the other backends have not been checked against it.
+`wfo` follows this, except when a completed create names no subscription (below); the other backends have
+not been checked against it.
 
 `wfo` polls the workflow process with a deadline and retries a failed poll; `GIVE_UP_STATUSES` are the
 statuses that end a wait. A wait that gives up leaves a live process in the orchestrator: a create can
 still produce a circuit SuPA does not know, and a terminate can still complete after SuPA recorded
 `DeactivateFailed`. The log line carries the process id. The `modify_note` wait is capped at
-`NOTE_TIMEOUT` and its failure swallowed.
+`NOTE_TIMEOUT` and its failure swallowed. A completed create names its subscription in the process state,
+nested or bare, or else in `subscriptions` when that lists exactly one (core stores that relation only when
+the workflow passes `process_id`). A create that names none is logged with its process id and fails the
+activate: the circuit exists and SuPA cannot name it.
 
 A start POST that times out waiting for the answer may also have created a process: the orchestrator
 commits it before it answers, with a server-side id and no idempotency key. `_start_process` logs `the
@@ -100,7 +104,7 @@ The backend is one instance shared by every job thread. Bind per-call log contex
 kept each call's fields on the shared logger, so later lines carried another call's `primitive` and
 `subscription_id`.
 
-`wfo` talks to any orchestrator-core Workflow Orchestrator: workflows and domain models over REST, subscription lookups (STP list by product tag, circuit status for the health check) over GraphQL. Do not use `/api/subscriptions/search` for lookups: it reads the `subscriptions_search` materialized view, whose refresh core throttles to once per 120 s, so a subscription that went active within that window stays indexed as `provisioning` until the next write. Everything except the create form (`_create_form`) and the STP mapping (`_stp_from_domain_model`) is product-agnostic; site-specific products subclass those two methods in a module on `PYTHONPATH`. Its settings live in `wfo.env` with a `wfo_` env prefix. Its `modify_note` step is best-effort, per the activate contract. It caches the OIDC access token (not when `expires_in` is missing), without a lock; a 401 for a cached token drops it and retries the request once.
+`wfo` talks to any orchestrator-core Workflow Orchestrator: workflows and domain models over REST, subscription lookups (STP list by product tag, circuit status for the health check) over GraphQL. Do not use `/api/subscriptions/search` for lookups: it reads the `subscriptions_search` materialized view, whose refresh core throttles to once per 120 s, so a subscription that went active within that window stays indexed as `provisioning` until the next write. Everything except the create form (`_create_form`) and the STP mapping (`_stp_from_domain_model`) is product-agnostic; site-specific products subclass those two methods in a module on `PYTHONPATH`. Its settings live in `wfo.env` with a `wfo_` env prefix. Its `modify_note` step is best-effort, per the activate contract. It caches the OIDC access token (not when `expires_in` is missing), without a lock; a 401 for a cached token drops it and retries the request once. `deactivate` reads the status of the subscription first (GraphQL `subscription(id:)` reads the table, not the search index) and succeeds without a workflow when it is `terminated`: core refuses to terminate such a subscription, so a deactivate that runs again after a restart would end in the final `DeactivateFailed`. A status that cannot be read is no reason to skip the workflow, and an id that the orchestrator does not know is not counted as done, so that deactivate fails: it means a wrong id or orchestrator, or a subscription deleted by hand, and unlike `terminated` it does not show that the circuit was taken down. A restart while the first terminate is still running ends in `DeactivateFailed` nonetheless, as core refuses a second terminate for a subscription that is not in sync.
 
 ### Custom Build Backend
 

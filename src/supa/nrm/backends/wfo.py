@@ -275,13 +275,17 @@ class Backend(BaseBackend):
         timeout = (self.backend_settings.connect_timeout, self.backend_settings.read_timeout)
         return self._request_json("cannot get url", url, lambda: self._send_authorised(get, url, timeout=timeout))
 
-    def _post_json(self, url: str, json: Any, method: Optional[Callable[..., Response]] = None) -> Any:
+    def _post_json(
+        self, url: str, json: Any, method: Optional[Callable[..., Response]] = None, *, read_only: bool = False
+    ) -> Any:
         """Post JSON to an authorised URL and return the JSON body of the response.
 
         ``method`` takes the place of ``requests.post``, and is called with ``url``, ``headers``, ``json`` and
-        ``timeout``.
+        ``timeout``. ``read_only`` marks a POST that changes nothing, such as a GraphQL query: it waits
+        ``read_timeout``, not ``write_timeout``.
         """
-        timeout = (self.backend_settings.connect_timeout, self.backend_settings.write_timeout)
+        wait = self.backend_settings.read_timeout if read_only else self.backend_settings.write_timeout
+        timeout = (self.backend_settings.connect_timeout, wait)
         return self._request_json(
             "cannot post url", url, lambda: self._send_authorised(method or post, url, json=json, timeout=timeout)
         )
@@ -446,17 +450,26 @@ class Backend(BaseBackend):
             time.sleep(min(delay, remaining))
 
     @staticmethod
-    def _subscription_id_from(process_info: Any) -> str:
-        state = process_info["current_state"]
-        # Workflows either nest the subscription in the state or, like orchestrator-core's
-        # store_process_subscription(), put the bare subscription_id there.
-        subscription = state.get("subscription", state)
-        return str(subscription["subscription_id"])
+    def _subscription_id_from(process_info: Any) -> Optional[str]:
+        """Return the subscription that a completed create process made, or ``None`` when its info does not say.
+
+        Workflows either nest the subscription in the state or, like orchestrator-core's
+        ``store_process_subscription()``, put the bare ``subscription_id`` there. Failing both, the process names
+        the subscriptions it relates to, and that is only an answer when it is exactly one.
+        """
+        match process_info:
+            case {"current_state": {"subscription": {"subscription_id": str() as subscription_id}}} if subscription_id:
+                return subscription_id
+            case {"current_state": {"subscription_id": str() as subscription_id}} if subscription_id:
+                return subscription_id
+            case {"subscriptions": [{"subscription_id": str() as subscription_id}]} if subscription_id:
+                return subscription_id
+        return None
 
     def _graphql(self, query: str, variables: Dict[str, Any]) -> Any:
         """Run a query against the orchestrator GraphQL API and return its ``data``."""
         result = self._post_json(
-            f"{self.backend_settings.base_url}/api/graphql", {"query": query, "variables": variables}
+            f"{self.backend_settings.base_url}/api/graphql", {"query": query, "variables": variables}, read_only=True
         )
         if errors := result.get("errors"):
             reason = "; ".join(error["message"] for error in errors)
@@ -481,16 +494,39 @@ class Backend(BaseBackend):
             has_next_page = subscriptions["pageInfo"]["hasNextPage"]
         return subscription_ids
 
+    def _get_subscription_status(self, subscription_id: str) -> Optional[str]:
+        """Return the lifecycle status of a subscription in lower case, ``None`` when the orchestrator has none."""
+        match self._graphql(SUBSCRIPTION_STATUS_QUERY, {"id": subscription_id})["subscription"]:
+            case {"status": str() as status}:
+                return status.lower()
+        return None
+
     def _is_healthy(self, circuit_id: str) -> bool:
-        subscription = self._graphql(SUBSCRIPTION_STATUS_QUERY, {"id": circuit_id})["subscription"]
-        if subscription is None:
+        status = self._get_subscription_status(circuit_id)
+        if status is None:
             raise NsiException(GenericRmError, "cannot find subscription in NRM")
-        if subscription["status"].lower() == "terminated":  # definitely not active in NRM anymore
+        if status == "terminated":  # definitely not active in NRM anymore
             self.log.warning("unhealthy")
             return False
         else:
             self.log.debug("healthy")
             return True
+
+    def _already_terminated(self, subscription_id: str) -> bool:
+        """Tell whether the orchestrator already terminated the subscription; a status that cannot be read says no.
+
+        Core sets ``terminated`` after the steps of its terminate workflow that take the circuit down.
+        """
+        try:
+            return self._get_subscription_status(subscription_id) == "terminated"
+        except Exception as exc:
+            # A failed request was logged by its helper; anything else needs its traceback.
+            self.log.warning(
+                "cannot read the subscription status, terminating anyway",
+                reason=str(exc),
+                exc_info=not isinstance(exc, NsiException),
+            )
+            return False
 
     def _get_domain_model(self, subscription_id: str) -> Any:
         """Fetch the domain model of a single subscription."""
@@ -535,6 +571,10 @@ class Backend(BaseBackend):
         with bound_contextvars(primitive="activate", connection_id=str(connection_id)):
             process = self._workflow_create(src_port_id, src_vlan, dst_port_id, dst_vlan, bandwidth)
             subscription_id = self._subscription_id_from(self._wait_for_completion(process["id"]))
+            if subscription_id is None:
+                reason = "workflow completed without a subscription id"
+                self.log.warning("the circuit exists but SuPA cannot name it", reason=reason, process_id=process["id"])
+                raise NsiException(GenericRmError, reason)
             with bound_contextvars(subscription_id=subscription_id):
                 # The circuit exists now; failing on the note would leave it in the NRM unknown to SuPA.
                 try:
@@ -555,9 +595,13 @@ class Backend(BaseBackend):
     ) -> Optional[str]:
         """Deactivate resources in NRM.
 
-        The subscription is terminated, so there is no circuit_id left to return.
+        The subscription is terminated, so there is no circuit_id left to return. One that is terminated already
+        counts as deactivated: core refuses to terminate it, and ``DeactivateFailed`` is final.
         """
         with bound_contextvars(primitive="deactivate", subscription_id=circuit_id, connection_id=str(connection_id)):
+            if self._already_terminated(circuit_id):
+                self.log.info("subscription already terminated, nothing to deactivate")
+                return None
             process = self._workflow_terminate(circuit_id)
             self._wait_for_completion(process["id"])
             return None
