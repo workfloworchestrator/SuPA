@@ -2,14 +2,16 @@
 
 import threading
 from types import SimpleNamespace
-from typing import Any, Dict, Iterator
+from typing import Any, Dict, Iterator, Sequence
 from unittest.mock import patch
 
 import pytest
 from ncclient.operations import TimeoutExpiredError
 from ncclient.transport.errors import SessionCloseError
+from structlog.testing import capture_logs
 
 from supa.job.shared import NsiException
+from supa.nrm.backends.ciena8190 import Tables, _created_objects
 from tests.shared.ciena import CIRCUIT, FORWARDING_DOMAIN, FakeDevice, connection_args, new_backend, rpc_error
 
 ACTIVATED = {
@@ -301,19 +303,22 @@ def test_primitives_of_two_connections_do_not_interleave() -> None:
     The discard drops what A has not committed yet, and A's commit then succeeds with nothing in it.
     """
     device = RaceDevice()
+    device.add_circuit(src_port="30", dst_port="31")  # B's: it has edits to make, an activate of A's route has none
     backend = new_backend(device)
     results: Dict[str, Any] = {}
 
-    def activate(name: str) -> None:
+    def run(name: str, primitive: Any, **route: Any) -> None:
         try:
-            results[name] = backend.activate(**connection_args())
+            results[name] = primitive(**connection_args(**route))
         except NsiException as exc:
             results[name] = exc
 
-    thread_a = threading.Thread(target=activate, args=("A",), name="A")
+    thread_a = threading.Thread(target=run, args=("A", backend.activate), name="A")
     thread_a.start()
     assert device.a_in_validate.wait(5), "A made its edits and waits for its validate"
-    thread_b = threading.Thread(target=activate, args=("B",), name="B")
+    thread_b = threading.Thread(
+        target=run, args=("B", backend.terminate), kwargs={"src_port_id": "30", "dst_port_id": "31"}, name="B"
+    )
     thread_b.start()
     assert not device.b_edited.wait(0.3), "B did not start editing while A holds the device"
     device.resume_a.set()
@@ -322,4 +327,189 @@ def test_primitives_of_two_connections_do_not_interleave() -> None:
 
     assert isinstance(results["A"], str), "A got a circuit id"
     assert isinstance(results["B"], NsiException), "B failed on its second edit"
-    assert device.left() == ACTIVATED, "everything A edited is on the device"
+    foreign = {"classifiers": ["CL-30-2394", "CL-31-2394"], "fps": ["FP-30-2394", "FP-31-2394"], "fds": ["FD-30-31"]}
+    assert device.left() == {table: sorted(ACTIVATED[table] + foreign[table]) for table in ACTIVATED}, (
+        "everything A edited is on the device, and B's failed edits are not"
+    )
+
+
+def test_activate_of_a_circuit_that_is_up_edits_nothing_and_returns_a_new_id() -> None:
+    """The activate that ``ActivateJob.recover`` runs again finds the circuit: ``connections.circuit_id`` is unique."""
+    device = FakeDevice()
+    backend = new_backend(device)
+    first = backend.activate(**connection_args(circuit_id=None))
+    edits = device.calls.count("edit_config")
+    second = backend.activate(**connection_args(circuit_id=None))
+    assert second and second != first
+    assert device.calls.count("edit_config") == edits
+    assert device.left() == ACTIVATED
+
+
+@pytest.mark.parametrize("candidate", [True, False], ids=["candidate", "running"])
+def test_activate_after_deactivate_enables_the_circuit_again(candidate: bool) -> None:
+    """A circuit that ``deactivate`` disabled is not up, so ``activate`` edits it, which enables the flow points."""
+    device = FakeDevice(candidate=candidate)
+    backend = new_backend(device)
+    backend.activate(**connection_args(circuit_id=None))
+    backend.deactivate(**connection_args())
+    assert not any(fp["admin_state"] for fp in backend._parse_flow_points().values())
+    assert backend.activate(**connection_args(circuit_id=None))
+    assert all(fp["admin_state"] for fp in backend._parse_flow_points().values())
+    assert device.left() == ACTIVATED
+
+
+FAILURES = [
+    pytest.param(candidate, operation, skipped, id=f"{'candidate' if candidate else 'running'}-{operation}-{skipped}")
+    for candidate in (True, False)
+    for operation, skipped in [("edit_config", n) for n in range(5)] + [("validate", 0), ("commit", 0)]
+    if candidate or operation not in ("validate", "commit")
+]
+"""A request that the device refuses: which, and how many of its kind it takes before. A running datastore has no
+commit, and a validate that fails after its edits leaves the circuit on the device, which is no failure."""
+
+
+@pytest.mark.parametrize(("candidate", "operation", "skipped"), FAILURES)
+def test_failed_activate_leaves_nothing_on_the_device(candidate: bool, operation: str, skipped: int) -> None:
+    """After a request that the device refuses, whatever ``activate`` edited is gone: nothing is left to find."""
+    device = FakeDevice(candidate=candidate)
+    device.faults[operation] = [None] * skipped + [rpc_error("rejected")]
+    backend = new_backend(device)
+    with pytest.raises(NsiException, match="Failed to"):
+        backend.activate(**connection_args(circuit_id=None))
+    assert device.left() == {}
+    assert backend._get_circuit(**CIRCUIT) is None
+
+
+def test_activate_whose_validate_fails_on_a_running_datastore_is_active() -> None:
+    """The edits of a running datastore are live: the device holds the circuit, so ``activate`` returns its id."""
+    device = FakeDevice(candidate=False)
+    device.faults["validate"] = [rpc_error("invalid")]
+    backend = new_backend(device)
+    assert backend.activate(**connection_args(circuit_id=None))
+    assert device.left() == ACTIVATED
+
+
+@pytest.mark.parametrize("candidate", [True, False], ids=["candidate", "running"])
+def test_failed_activate_leaves_what_was_there_before(candidate: bool) -> None:
+    """The objects of a circuit that ``deactivate`` disabled are not ``activate``'s to remove."""
+    device = FakeDevice(candidate=candidate)
+    backend = new_backend(device)
+    backend.activate(**connection_args(circuit_id=None))
+    backend.deactivate(**connection_args())
+    device.faults["edit_config"] = [None] * 4 + [rpc_error("rejected")]
+    with pytest.raises(NsiException, match="Failed to create flow point"):
+        backend.activate(**connection_args(circuit_id=None))
+    assert device.left() == ACTIVATED
+
+
+class LandingDevice(FakeDevice):
+    """A device whose commit lands, but whose answer is lost."""
+
+    def commit(self) -> None:
+        """Commit and then time out."""
+        super().commit()
+        raise TimeoutExpiredError("timed out")
+
+
+def test_activate_whose_commit_timed_out_but_landed_is_active(close_in_place: None) -> None:
+    """The device holds the circuit, so ``activate`` returns its id: ``ActivateFailed`` stores none, and it is final."""
+    device = LandingDevice()
+    backend = new_backend(device)
+    with connecting_to(device):
+        assert backend.activate(**connection_args(circuit_id=None))
+    assert device.left() == ACTIVATED
+    first, second = (
+        [timeout for operation, timeout in device.timeouts if operation == "get"][start : start + 3] for start in (0, 3)
+    )
+    assert first == [12.0] * 3, "the first read is quick"
+    assert second == [60.0] * 3, "the read after the failure waits as long as a commit, which may still be running"
+    assert backend._patient is False
+    assert ("discard_changes", 60.0) in device.timeouts, "so does the discard that opens the new session"
+
+
+def test_reads_after_the_failed_activate_are_quick_again() -> None:
+    """Only the read that settles a failed ``activate`` waits as long as a commit."""
+    device = FakeDevice()
+    device.faults["commit"] = [rpc_error("invalid")]
+    backend = new_backend(device)
+    with pytest.raises(NsiException, match="Failed to commit"):
+        backend.activate(**connection_args(circuit_id=None))
+    backend.terminate(**connection_args(circuit_id="none"))
+    gets = [timeout for operation, timeout in device.timeouts if operation == "get"]
+    assert gets == [12.0] * 3 + [60.0] * 3 + [12.0] * 3
+
+
+def test_failed_activate_on_a_device_that_cannot_be_read_leaves_the_circuit_and_says_so(close_in_place: None) -> None:
+    """The commit may have landed: nothing is deleted, the failure is raised, and the log says the circuit may exist."""
+    device = FakeDevice()
+    device.faults["commit"] = [TimeoutExpiredError("timed out")]
+    backend = new_backend(device)
+    with patch("supa.nrm.backends.ciena8190.manager.connect", side_effect=OSError("unreachable")):
+        with capture_logs() as logs:
+            with pytest.raises(NsiException, match="Failed to commit the configuration"):
+                backend.activate(**connection_args(circuit_id=None))
+    assert [log["event"] for log in logs if "may exist" in log["event"]] == [
+        "The circuit may exist on the device, its state after the failure is unknown"
+    ]
+    assert device.calls.count("edit_config") == 5, "nothing was deleted"
+
+
+def test_failed_activate_that_cannot_remove_what_it_created_raises_its_own_failure() -> None:
+    """A device that refuses the clean-up too: the failure of ``activate`` is raised, and the log says what is left."""
+    device = FakeDevice(candidate=False)
+    device.faults["edit_config"] = [None] * 4 + [rpc_error("rejected"), rpc_error("locked")]
+    backend = new_backend(device)
+    with capture_logs() as logs:
+        with pytest.raises(NsiException, match="Failed to create flow point"):
+            backend.activate(**connection_args(circuit_id=None))
+    assert [log["event"] for log in logs if "may exist" in log["event"]] == [
+        "The circuit may exist on the device, what the failed activate created was not removed"
+    ]
+    assert device.left() == {
+        "classifiers": ["opennsa-ams-2394", "opennsa-nyc-2394"],
+        "fps": ["opennsa-ams-2394"],
+        "fds": [FORWARDING_DOMAIN],
+    }
+
+
+def tables(
+    classifiers: Sequence[str] = (),
+    flow_points: Sequence[tuple[str, str, Sequence[str]]] = (),
+    forwarding_domains: Sequence[str] = (),
+) -> Tables:
+    """Build the tables of a device: flow points are ``(name, forwarding domain, classifiers)``."""
+    return (
+        {name: {"name": name, "vlan": 2394} for name in classifiers},
+        {
+            name: {"name": name, "admin_state": True, "port": "22", "fd": fd, "classifiers": list(cls)}
+            for name, fd, cls in flow_points
+        },
+        {name: {"name": name} for name in forwarding_domains},
+    )
+
+
+NAMES = ("fd", "a", "b")
+CREATED = tables(["a", "b"], [("a", "fd", ["a"]), ("b", "fd", ["b"])], ["fd"])
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        pytest.param(tables(), CREATED, (["a", "b"], ["fd"], ["a", "b"]), id="all-created"),
+        pytest.param(CREATED, CREATED, ([], [], []), id="all-there-before"),
+        pytest.param(
+            tables(["a", "b"], forwarding_domains=["fd"]), CREATED, (["a", "b"], [], []), id="flow-points-only"
+        ),
+        pytest.param(tables(), tables(["a", "b"]), ([], [], ["a", "b"]), id="classifiers-only"),
+        pytest.param(tables(), tables(), ([], [], []), id="nothing-created"),
+        pytest.param(
+            tables(),
+            tables(["a", "b"], [("a", "fd", ["a"]), ("other", "else", ["b"])], ["fd", "else"]),
+            (["a"], ["fd"], ["a"]),
+            id="classifier-that-a-flow-point-of-someone-else-uses",
+        ),
+    ],
+)
+def test_created_objects(before: Tables, after: Tables, expected: tuple) -> None:
+    """Only the objects of the circuit that were not there before are removed, and no classifier that is in use."""
+    assert _created_objects(before, after, NAMES) == expected

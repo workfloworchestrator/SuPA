@@ -12,9 +12,15 @@ and base-image updates are not listed, except for security fixes.
 - ciena8190: `rpc_timeout` (default 60 s) for the answer to a request that changes the device, a commit included,
   and `read_timeout` (default 12 s) for a read. Connecting still waits 5 s, which until now was also the time that
   every request waited.
+- ciena8190: `health_check`. A connection is force ended when the device does not hold its circuit, whole and with
+  both flow points enabled, in `health_check_misses` (default 3) checks in a row. A device that cannot be read or
+  is busy, and a circuit that someone changed, count nothing. One read of the device serves the checks of a round.
 
 ### Changed
 
+- ciena8190: `activate` of a circuit that is already on the device, whole and with both flow points enabled, makes
+  no edit and returns a new circuit id, so that the activate that `ActivateJob.recover` runs again after a restart
+  succeeds. A circuit that someone changed fails it, as it does `deactivate` and `terminate`.
 - ciena8190: `deactivate` succeeds when the circuit is no longer on the device, as `terminate` does. The
   deactivate that follows a terminate no longer fails with "No such circuit exists" and ends in the final
   `DeactivateFailed`, and no `deactivateFailed` event follows the `TerminateConfirmed`.
@@ -34,6 +40,10 @@ and base-image updates are not listed, except for security fixes.
 - ciena8190: `activate`, `deactivate` and `terminate` of different connections no longer interleave on the one
   session. A failed edit of one connection discarded the pending edits of another, whose commit then succeeded
   without them: the connection was `Activated` with no circuit on the device.
+- ciena8190: a failed `activate` reads the device again, waiting as long as a commit, and removes what it created.
+  A commit that timed out but landed is no failure: `activate` returns the circuit id, where `ActivateFailed`
+  stored none and the circuit stayed on the device. A device that cannot be read then is logged as "the circuit
+  may exist".
 - ciena8190: a flow point of someone else with more than one classifier, a classifier without VLAN or a flow point
   that cannot be parsed no longer fails `deactivate` and `terminate` of every circuit. Nor does an STP in the
   topology that cannot be read: the names that come from it are only needed for a circuit that is not whole.

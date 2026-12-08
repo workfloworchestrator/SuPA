@@ -365,9 +365,9 @@ def test_get_circuit_that_someone_changed_is_not_gone(device: Dict[str, str]) ->
         make_backend(device)._get_circuit(**CIRCUIT)
 
 
-@pytest.mark.parametrize("method", ["deactivate", "terminate"])
+@pytest.mark.parametrize("method", ["activate", "deactivate", "terminate"])
 def test_circuit_that_someone_changed_is_not_touched_and_not_reported_gone(method: str) -> None:
-    """``deactivate`` and ``terminate`` fail for it, so that the circuit is not confirmed down or deleted while up."""
+    """The primitives fail for it: it is not confirmed down or deleted while up, or joined by a new flow point."""
     backend = make_backend(THIRD_FLOW_POINT_DEVICE)
     with pytest.raises(NsiException, match="was changed on the device"):
         getattr(backend, method)(**connection_args())
