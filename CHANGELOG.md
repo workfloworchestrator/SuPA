@@ -7,8 +7,40 @@ and base-image updates are not listed, except for security fixes.
 
 ## [Unreleased]
 
+### Added
+
+- ciena8190: `rpc_timeout` (default 60 s) for the answer to a request that changes the device, a commit included,
+  and `read_timeout` (default 12 s) for a read. Connecting still waits 5 s, which until now was also the time that
+  every request waited.
+
+### Changed
+
+- ciena8190: `deactivate` succeeds when the circuit is no longer on the device, as `terminate` does. The
+  deactivate that follows a terminate no longer fails with "No such circuit exists" and ends in the final
+  `DeactivateFailed`, and no `deactivateFailed` event follows the `TerminateConfirmed`.
+- ciena8190: a circuit that someone changed on the device, with a flow point or a classifier added, is neither
+  disabled nor deleted, and not reported as gone: `deactivate` and `terminate` fail with "The circuit was changed
+  on the device". `terminate` used to succeed for it without deleting anything.
+- ciena8190: a failure other than an rpc-error, a timeout included, drops the session; the next call opens a new
+  one, which discards what the old one left in the candidate datastore. `activate`, `deactivate` and `terminate`
+  start with a read, which replaces a session that died while idle, where the first edit of `activate` failed for
+  good.
+- ciena8190: the ports are read from the topology on every call, not once per process. A first read that failed
+  left them empty until a restart, and an STP added later was not seen. An STP without VLANs is skipped, where it
+  raised.
+
 ### Fixed
 
+- ciena8190: `activate`, `deactivate` and `terminate` of different connections no longer interleave on the one
+  session. A failed edit of one connection discarded the pending edits of another, whose commit then succeeded
+  without them: the connection was `Activated` with no circuit on the device.
+- ciena8190: a flow point of someone else with more than one classifier, a classifier without VLAN or a flow point
+  that cannot be parsed no longer fails `deactivate` and `terminate` of every circuit. Nor does an STP in the
+  topology that cannot be read: the names that come from it are only needed for a circuit that is not whole.
+- ciena8190: a forwarding domain with fewer than two flow points is found by the name that `activate` gives it, so
+  a `terminate` that is retried after a failure on a device without candidate datastore deletes what is left,
+  where it used to succeed without deleting anything. A failure after the forwarding domain was deleted still
+  leaves its classifiers. A classifier that another flow point uses is not deleted.
 - The health check no longer force ends a connection that was terminated or reached its end time while the
   check ran, and a connection that cannot be force ended no longer stops the check of the others (#623).
 - The health check cancels the scheduled end of a connection it force ends. A scheduled end that still
