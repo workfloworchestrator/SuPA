@@ -1,16 +1,23 @@
 # Contributed by Andrew Lytvynov (CANARIE Inc.), 2025
 import logging
-from typing import Any, Generator, Optional
+from contextlib import suppress
+from functools import wraps
+from itertools import groupby
+from operator import itemgetter
+from threading import RLock, Thread
+from typing import Any, Callable, Concatenate, Generator, Optional
 from uuid import UUID, uuid4
 
 import xmltodict
 from ncclient import manager
+from ncclient.operations import RPCError
 from pydantic_settings import BaseSettings
 
 from supa.connection.error import GenericRmError
 from supa.job.shared import NsiException
 from supa.nrm.backend import STP, BaseBackend
 from supa.util.find import find_file
+from supa.util.vlan import VlanRanges
 
 logging.getLogger("ncclient").setLevel(logging.WARNING)
 
@@ -22,6 +29,8 @@ class BackendSettings(BaseSettings):
     port: int = 0
     username: str = ""
     password: str = ""
+    rpc_timeout: float = 60.0  # seconds to wait for the answer to a request that changes the device, a commit included
+    read_timeout: float = 12.0  # seconds to wait for the answer to a read or a discard, which are quick
 
 
 class Ciena8190:
@@ -225,6 +234,95 @@ class Ciena8190:
         return Ciena8190.CONFIG.format(config=Ciena8190.DISABLE_FLOW_POINT.format(name=name))
 
 
+CONNECT_TIMEOUT = 5  # seconds to wait for the SSH connection to the device
+
+
+def _serialized[**P, R](method: Callable[Concatenate["Backend", P], R]) -> Callable[Concatenate["Backend", P], R]:
+    """Run a primitive with the device lock held.
+
+    All threads share one NETCONF session and one candidate datastore. The edits, validate and commit of one
+    connection must not interleave with those of another: the discard after a failed edit would drop the
+    pending edits of the other, and its commit would then succeed without them.
+    """
+
+    @wraps(method)
+    def wrapper(self: "Backend", *args: P.args, **kwargs: P.kwargs) -> R:
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
+def _close_quietly(session: Any) -> None:
+    """Close a NETCONF session that was dropped. Closing a dead one can block, so this runs in its own thread."""
+    with suppress(Exception):
+        session.session.close()
+
+
+def _forwarding_domain_name(src_stp: str, dst_stp: str, src_vlan: int, dst_vlan: int) -> str:
+    """Return the name of the forwarding domain of a circuit, which is unique to its two ends."""
+    return "opennsa-{src_stp}-{dst_stp}-{src_vlan}-{dst_vlan}".format(
+        src_stp=src_stp, dst_stp=dst_stp, src_vlan=src_vlan, dst_vlan=dst_vlan
+    )
+
+
+def _object_name(stp: str, vlan: int) -> str:
+    """Return the name of the classifier and of the flow point of one end of a circuit."""
+    return "opennsa-{stp}-{vlan}".format(stp=stp, vlan=vlan)
+
+
+def _flow_point_end(fp: dict, classifiers: dict) -> Optional[tuple[str, int]]:
+    """Return the port and VLAN of a flow point, or None when it is not one that ``activate`` creates.
+
+    Those have one classifier, and the classifier has a VLAN.
+    """
+    match fp["classifiers"]:
+        case [name] if name in classifiers:
+            return fp["port"], classifiers[name]["vlan"]
+        case _:
+            return None
+
+
+def _whole_circuit(
+    members: dict[str, list[dict]], fd_ends: dict[str, set], ends: set[tuple[str, int]]
+) -> Optional[str]:
+    """Return the forwarding domain with two flow points, one at each end, whatever its name, or None."""
+    return next((name for name, fps in members.items() if len(fps) == 2 and fd_ends[name] == ends), None)
+
+
+def _partly_deleted_circuit(
+    members: dict[str, list[dict]], fd_ends: dict[str, set], ends: set[tuple[str, int]], derived_name: Optional[str]
+) -> Optional[str]:
+    """Return ``derived_name`` if that forwarding domain is a circuit between two ends that was deleted in part.
+
+    It has fewer than two flow points, which are all at these ends. A flow point at one end is not enough without
+    the name: it may belong to another circuit that uses that port and VLAN.
+    """
+    if derived_name is None or derived_name not in members:
+        return None
+    return derived_name if len(members[derived_name]) < 2 and fd_ends[derived_name] <= ends else None
+
+
+def _touched_ends(fps: list[dict], classifiers: dict) -> set[tuple[str, int]]:
+    """Return the port and VLAN of every classifier of the flow points, one flow point having more than one."""
+    return {(fp["port"], classifiers[name]["vlan"]) for fp in fps for name in fp["classifiers"] if name in classifiers}
+
+
+def _changed_forwarding_domain(
+    members: dict[str, list[dict]], classifiers: dict, ends: set[tuple[str, int]], derived_name: Optional[str]
+) -> Optional[str]:
+    """Return a forwarding domain that is the circuit between two ends, changed by someone, or None.
+
+    It connects both ends or has the name ``activate`` gives the forwarding domain of these ends, but it is not a
+    circuit as ``activate`` creates it: a flow point or a classifier was added. Neither disabling nor deleting it is
+    safe, and it is not gone either.
+    """
+    return next(
+        (name for name, fps in members.items() if name == derived_name or ends <= _touched_ends(fps, classifiers)),
+        None,
+    )
+
+
 class Backend(BaseBackend):
     """Ciena 8190 (SAOS 10.x) NRM backend."""
 
@@ -259,12 +357,11 @@ class Backend(BaseBackend):
         super(Backend, self).__init__()
         self._settings = BackendSettings(_env_file=(env_file := find_file("ciena8190.env")))  # type: ignore[call-arg]
         self.log.info("Read backend properties", path=str(env_file))
-        self._manager = None
-        self._capabilities: list[str] = []
-        self._is_candidate_flag: Optional[bool] = None
+        self._manager: Optional[Any] = None
+        self._lock = RLock()
 
     def _get_ports(self) -> dict:
-        """Get a mapping of ports to STP IDs and VLAN ranges.
+        """Get a mapping of ports to STP IDs and VLAN ranges, read from the topology on every call.
 
         Return Example:
             {
@@ -276,31 +373,32 @@ class Backend(BaseBackend):
                 },
             }
         """
-        if not hasattr(self, "_ports"):
-            self._ports: dict[str, dict[tuple[int, int], str]] = {}
-            for stp in self.topology():
-                if stp.port_id not in self._ports:
-                    self._ports[stp.port_id] = {}
-                for vlans in stp.vlans.split(","):
-                    (start_vlan, end_vlan) = (
-                        (int(vlans), int(vlans)) if "-" not in vlans else tuple(map(int, vlans.split("-")))
-                    )
-                    self._ports[stp.port_id][(start_vlan, end_vlan)] = stp.stp_id
-        return self._ports
+        ports: dict[str, dict[tuple[int, int], str]] = {}
+        for stp in self.topology():
+            ports.setdefault(stp.port_id, {}).update(
+                dict.fromkeys(VlanRanges(stp.vlans).to_list_of_tuples(), stp.stp_id)
+            )
+        return ports
+
+    def _get_stp_ids(self, src_port_id: str, src_vlan: int, dst_port_id: str, dst_vlan: int) -> tuple[str, str]:
+        """Get the STP IDs of both ends, reading the topology once."""
+        ports = self._get_ports()
+        return self._get_stp_id(src_port_id, src_vlan, ports), self._get_stp_id(dst_port_id, dst_vlan, ports)
 
     def _get_stp_id(
         self,
         port_id: str,
         vlan: int,
+        ports: Optional[dict] = None,
     ) -> Any:
-        """Get the STP ID for a given port and VLAN.
+        """Get the STP ID for a given port and VLAN, from ``ports`` or else from the topology.
 
         Example:
             >>> Backend._get_stp_id(port_id='et-0/0/19', vlan=1100)
             'AMST1'
         """
-        ports = self._get_ports()
-        if port_id not in self._get_ports():
+        ports = self._get_ports() if ports is None else ports
+        if port_id not in ports:
             raise NsiException(GenericRmError, "Port {port} not found".format(port=port_id))
         for (start_vlan, end_vlan), stp_id in ports[port_id].items():
             if start_vlan <= vlan <= end_vlan:
@@ -308,46 +406,93 @@ class Backend(BaseBackend):
         raise NsiException(GenericRmError, "VLAN {vlan} not found on the port {port}".format(port=port_id, vlan=vlan))
 
     def _get_manager(self) -> manager.Manager:
-        """Return an active NETCONF manager session."""
-        if not self._manager:
-            try:
-                self._manager = manager.connect(
-                    host=self._settings.host,
-                    port=self._settings.port,
-                    username=self._settings.username,
-                    password=self._settings.password,
-                    hostkey_verify=False,
-                    timeout=5,
-                    # Enables the use of an SSH agent to provide authentication credentials
-                    # from memory.
-                    allow_agent=False,
-                    # Controls whether to search the filesystem for SSH private keys stored
-                    # in the default directories (like ~/.ssh).
-                    look_for_keys=False,
-                )
-            except Exception as e:
-                self.log.warning("Failed to connect to device", reason=str(e))
-                raise NsiException(GenericRmError, str(e)) from e
-            self.log.info(
-                "Connected to device",
+        """Return the NETCONF session, opening one when there is none."""
+        if self._manager is None:
+            self._connect()
+        return self._manager
+
+    def _connect(self) -> None:
+        """Open a NETCONF session and discard what an earlier session left in the candidate datastore.
+
+        Only the first call of a primitive, or the first after a dropped session, gets here, never one in the
+        middle of its edits: after a failure ``_call`` drops the session and the primitive raises.
+        """
+        try:
+            self._manager = manager.connect(
                 host=self._settings.host,
                 port=self._settings.port,
                 username=self._settings.username,
+                password=self._settings.password,
+                hostkey_verify=False,
+                timeout=CONNECT_TIMEOUT,
+                # Enables the use of an SSH agent to provide authentication credentials
+                # from memory.
+                allow_agent=False,
+                # Controls whether to search the filesystem for SSH private keys stored
+                # in the default directories (like ~/.ssh).
+                look_for_keys=False,
             )
-        return self._manager
+        except Exception as e:
+            self.log.warning("Failed to connect to device", reason=str(e))
+            raise NsiException(GenericRmError, str(e)) from e
+        self.log.info(
+            "Connected to device",
+            host=self._settings.host,
+            port=self._settings.port,
+            username=self._settings.username,
+        )
+        try:
+            self._discard()
+        except NsiException:
+            if self._manager is not None:  # a failure other than an rpc-error dropped it already
+                self._drop_session(self._manager)  # one that could not be cleaned is not kept: the next call tries
+            raise
 
-    def _get_capabilities(self) -> list[Any]:
-        """Get the device capabilities."""
-        if not self._capabilities:
-            self._capabilities = self._get_manager().server_capabilities
-        return self._capabilities
+    def _call(self, operation: str, *args: Any, **kwargs: Any) -> Any:
+        """Run a NETCONF operation on the session.
+
+        An rpc-error is the answer of the device and leaves the session usable. Any other failure, a timeout
+        included, leaves it in doubt, so it is dropped and the next call opens a new one.
+        """
+        session = self._get_manager()
+        quick = operation in ("get", "discard_changes")  # a short table, and nothing to undo
+        session.timeout = self._settings.read_timeout if quick else self._settings.rpc_timeout
+        try:
+            return getattr(session, operation)(*args, **kwargs)
+        except RPCError:
+            raise
+        except Exception:
+            self._drop_session(session)
+            raise
+
+    def _drop_session(self, session: Any) -> None:
+        """Forget a session that may be dead, and close it in the background."""
+        if self._manager is session:
+            self._manager = None
+        self.log.warning("Dropped the device session, the next call opens a new one")
+        Thread(target=_close_quietly, args=(session,), daemon=True).start()
+
+    def _read_tables(self) -> tuple[dict, dict, dict]:
+        """Read the classifiers, flow points and forwarding domains of the device."""
+        return self._parse_classifiers(), self._parse_flow_points(), self._parse_forwarding_domains()
+
+    def _read_device(self) -> tuple[dict, dict, dict]:
+        """Read the tables of the device. A session that died while idle shows up here, and is replaced once.
+
+        Every primitive starts with it, so that happens before anything is written.
+        """
+        had_session = self._manager is not None
+        try:
+            return self._read_tables()
+        except NsiException:
+            if not had_session or self._manager is not None:  # the session is fine, or there was none to replace
+                raise
+        self.log.info("Reading the device again on a new session")
+        return self._read_tables()
 
     def _is_candidate(self) -> bool:
-        """Check whether candidate datastore is activated."""
-        _str = "urn:ietf:params:netconf:capability:candidate:1.0"
-        if self._is_candidate_flag is None:
-            self._is_candidate_flag = _str in self._get_capabilities()
-        return self._is_candidate_flag
+        """Check whether the session offers a candidate datastore."""
+        return "urn:ietf:params:netconf:capability:candidate:1.0" in self._get_manager().server_capabilities
 
     def _get_target(self) -> str:
         """Return the appropriate target datastore."""
@@ -361,7 +506,8 @@ class Backend(BaseBackend):
         """Create a classifier on the device."""
         self.log.info("Creating source classifier", name=name, vlan=vlan)
         try:
-            self._get_manager().edit_config(
+            self._call(
+                "edit_config",
                 target=self._get_target(),
                 config=Ciena8190.create_classifier(name=name, vlan=vlan),
             )
@@ -379,7 +525,8 @@ class Backend(BaseBackend):
         """Create a forwarding domain on the device."""
         self.log.info("Creating forwarding domain", name=name)
         try:
-            self._get_manager().edit_config(
+            self._call(
+                "edit_config",
                 target=self._get_target(),
                 config=Ciena8190.create_forwarding_domain(name=name, description=description),
             )
@@ -400,7 +547,8 @@ class Backend(BaseBackend):
         """Create a flow point on the device."""
         self.log.info("Creating flow point", name=name, fd=fd, port=port, classifier=classifier)
         try:
-            self._get_manager().edit_config(
+            self._call(
+                "edit_config",
                 target=self._get_target(),
                 config=Ciena8190.create_flow_point(
                     name=name,
@@ -426,7 +574,7 @@ class Backend(BaseBackend):
         """Validate the candidate configuration on the device."""
         self.log.info("Validating configuration")
         try:
-            self._get_manager().validate(source=self._get_target())
+            self._call("validate", source=self._get_target())
         except Exception as e:
             self.log.warning("Failed to validate the configuration", reason=str(e))
             self._discard()
@@ -434,11 +582,14 @@ class Backend(BaseBackend):
         self.log.info("Configuration validated successfully")
 
     def _discard(self) -> None:
-        """Discard the candidate configuration on the device."""
-        if self._is_candidate():
+        """Discard the candidate configuration on the device.
+
+        Nothing to do without a session: a failure dropped it, and the next one discards on connecting.
+        """
+        if self._manager is not None and self._is_candidate():
             self.log.info("Discarding configuration")
             try:
-                self._get_manager().discard_changes()
+                self._call("discard_changes")
             except Exception as e:
                 self.log.warning("Failed to discard the configuration", reason=str(e))
                 raise NsiException(GenericRmError, "Failed to discard the configuration") from e
@@ -449,7 +600,7 @@ class Backend(BaseBackend):
         if self._is_candidate():
             self.log.info("Committing configuration")
             try:
-                self._get_manager().commit()
+                self._call("commit")
             except Exception as e:
                 self.log.warning("Failed to commit the configuration", reason=str(e))
                 self._discard()
@@ -467,7 +618,7 @@ class Backend(BaseBackend):
         """
         self.log.info("Parsing classifiers")
         try:
-            response = self._get_manager().get(("subtree", Ciena8190.GET_CLASSIFIERS))
+            response = self._call("get", ("subtree", Ciena8190.GET_CLASSIFIERS))
             config = xmltodict.parse(response.data_xml)
 
             classifiers = {}
@@ -498,7 +649,7 @@ class Backend(BaseBackend):
         """
         self.log.info("Parsing forwarding domains")
         try:
-            response = self._get_manager().get(("subtree", Ciena8190.GET_FORWARDING_DOMAINS))
+            response = self._call("get", ("subtree", Ciena8190.GET_FORWARDING_DOMAINS))
             config = xmltodict.parse(response.data_xml)
 
             fds = {}
@@ -513,6 +664,27 @@ class Backend(BaseBackend):
             raise NsiException(GenericRmError, "Failed to parse forwarding domains") from e
         self.log.info("Forwarding domains parsed successfully", count=len(fds))
         return fds
+
+    def _parse_flow_point(self, fp: dict) -> Optional[tuple[str, dict]]:
+        """Parse one flow point, or skip it when it lacks what the flow points that ``activate`` creates all have.
+
+        One such flow point of someone else must not fail every primitive.
+        """
+        try:
+            name, port, fd = fp["name"], fp["logical-port"], fp["fd-name"]
+            classifiers = list(self._iter(fp.get("classifier-list", [])))
+            if not all(isinstance(value, str) for value in (name, port, fd, *classifiers)):
+                raise TypeError("an element with attributes where a name is expected")
+            return name, {
+                "name": name,
+                "admin_state": fp.get("admin-state", "enabled") == "enabled",
+                "port": port,
+                "fd": fd,
+                "classifiers": classifiers,
+            }
+        except (KeyError, AttributeError, TypeError) as e:
+            self.log.warning("Skipping a flow point that cannot be parsed", reason=repr(e))
+            return None
 
     def _parse_flow_points(self) -> dict:
         """Parse existing flow points on the device.
@@ -529,24 +701,11 @@ class Backend(BaseBackend):
         """
         self.log.info("Parsing flow points")
         try:
-            response = self._get_manager().get(("subtree", Ciena8190.GET_FLOW_POINTS))
+            response = self._call("get", ("subtree", Ciena8190.GET_FLOW_POINTS))
             config = xmltodict.parse(response.data_xml)
 
-            fps = {}
             _fps = self._iter(config.get("data", {}).get("fps", {}).get("fp", []))
-            for fp in _fps:
-                name = fp["name"]
-                admin_state = True if fp.get("admin-state", "enabled") == "enabled" else False
-                port = fp["logical-port"]
-                fd = fp["fd-name"]
-                classifiers = list(self._iter(fp.get("classifier-list", [])))
-                fps[name] = {
-                    "name": name,
-                    "admin_state": admin_state,
-                    "port": port,
-                    "fd": fd,
-                    "classifiers": classifiers,
-                }
+            fps = dict(filter(None, map(self._parse_flow_point, _fps)))
         except Exception as e:
             self.log.warning("Failed to parse flow points", reason=str(e))
             raise NsiException(GenericRmError, "Failed to parse flow points") from e
@@ -557,7 +716,7 @@ class Backend(BaseBackend):
         """Delete a classifier on the device."""
         self.log.info("Deleting classifier", name=name)
         try:
-            self._get_manager().edit_config(target=self._get_target(), config=Ciena8190.delete_classifier(name=name))
+            self._call("edit_config", target=self._get_target(), config=Ciena8190.delete_classifier(name=name))
         except Exception as e:
             self.log.warning("Failed to delete classifier", reason=str(e))
             self._discard()
@@ -568,7 +727,8 @@ class Backend(BaseBackend):
         """Delete a forwarding domain on the device."""
         self.log.info("Deleting forwarding domain", name=name)
         try:
-            self._get_manager().edit_config(
+            self._call(
+                "edit_config",
                 target=self._get_target(),
                 config=Ciena8190.delete_forwarding_domain(name=name),
             )
@@ -582,7 +742,7 @@ class Backend(BaseBackend):
         """Delete a flow point on the device."""
         self.log.info("Deleting flow point", name=name)
         try:
-            self._get_manager().edit_config(target=self._get_target(), config=Ciena8190.delete_flow_point(name=name))
+            self._call("edit_config", target=self._get_target(), config=Ciena8190.delete_flow_point(name=name))
         except Exception as e:
             self.log.warning("Failed to delete flow point", reason=str(e))
             self._discard()
@@ -593,7 +753,8 @@ class Backend(BaseBackend):
         """Disable a flow point on the device."""
         self.log.info("Disabling flow point", name=name)
         try:
-            self._get_manager().edit_config(
+            self._call(
+                "edit_config",
                 target=self._get_target(),
                 config=Ciena8190.disable_flow_point(name=name),
             )
@@ -603,94 +764,68 @@ class Backend(BaseBackend):
             raise NsiException(GenericRmError, "Failed to disable flow point") from e
         self.log.info("Flow point disabled successfully", name=name)
 
-    def _get_lookup(self) -> dict:
-        """Get lookup table of existing resources on the device.
+    def _derived_names(
+        self, src_port_id: str, src_vlan: int, dst_port_id: str, dst_vlan: int
+    ) -> tuple[Optional[str], set[str]]:
+        """Return the names ``activate`` gives the forwarding domain and the classifiers of the two ends.
+
+        No names when the topology has no STP for an end, or cannot be read: the circuit can then only be found by
+        its two flow points.
+        """
+        try:
+            src_stp, dst_stp = self._get_stp_ids(src_port_id, src_vlan, dst_port_id, dst_vlan)
+        except Exception as e:  # one STP that cannot be read must not stop a circuit that is found without names
+            self.log.warning("Cannot name the circuit from the topology", reason=str(e))
+            return None, set()
+        return _forwarding_domain_name(src_stp, dst_stp, src_vlan, dst_vlan), {
+            _object_name(src_stp, src_vlan),
+            _object_name(dst_stp, dst_vlan),
+        }
+
+    def _get_circuit(self, src_port_id: str, src_vlan: int, dst_port_id: str, dst_vlan: int) -> Optional[dict]:
+        """Get what the device holds of the circuit between two ends, or None.
+
+        The forwarding domain with a flow point at each end is the circuit, whatever its name. One that was deleted
+        in part is found by the name ``activate`` gave it, and so are the classifiers of its flow points that are
+        gone. Anything else is someone else's and left alone, but a forwarding domain that connects the two ends or
+        has that name without being a circuit as ``activate`` creates it was changed: that raises, as None would
+        report a circuit that is still there as gone. Of the classifiers only those that no other flow point uses
+        are returned, as the device refuses to delete one that is in use.
 
         Return Example:
           {
-            ('19', 111, '20', 111): {
-              'fd': 'FD-opennsa-19-20-111-111',
-              'flow_points': {'FP-opennsa-19-111', 'FP-opennsa-20-111'},
-              'classifiers': {'CL-opennsa-19-111', 'CL-opennsa-20-111'}
-            },
-            ('20', 111, '19', 111): {
-              'fd': 'FD-opennsa-19-20-111-111',
-              'flow_points': {'FP-opennsa-19-111', 'FP-opennsa-20-111'},
-              'classifiers': {'CL-opennsa-19-111', 'CL-opennsa-20-111'}
-            }
+            'fd': 'opennsa-AMST1-NYCN1-111-111',
+            'flow_points': {'opennsa-AMST1-111', 'opennsa-NYCN1-111'},
+            'classifiers': {'opennsa-AMST1-111', 'opennsa-NYCN1-111'}
           }
         """
-        classifiers = self._parse_classifiers()
-        fps = self._parse_flow_points()
-
-        # NOTE: No current support for multiple classifiers on a flow point
-        if any(len(v["classifiers"]) != 1 for _, v in fps.items()):
-            raise NsiException(
-                GenericRmError,
-                "Multiple classifiers configured on the single flow point: {fp}".format(
-                    fp=next(fd for fd, v in fps.items() if len(v["classifiers"]) != 1)
-                ),
-            )
-
-        fds = {
-            fd_name: {
-                **fd,
-                "flow_points": {fp_name: fp for fp_name, fp in fps.items() if fp["fd"] == fd_name},
-            }
-            for fd_name, fd in self._parse_forwarding_domains().items()
+        classifiers, fps, fds = self._read_device()
+        by_fd = {fd: list(group) for fd, group in groupby(sorted(fps.values(), key=itemgetter("fd")), itemgetter("fd"))}
+        members = {fd: by_fd.get(fd, []) for fd in fds}
+        fd_ends = {fd: {_flow_point_end(fp, classifiers) for fp in group} for fd, group in members.items()}
+        ends = {(src_port_id, src_vlan), (dst_port_id, dst_vlan)}
+        gone_classifiers: set[str] = set()
+        fd = _whole_circuit(members, fd_ends, ends)
+        if fd is None:
+            derived_fd, derived_classifiers = self._derived_names(src_port_id, src_vlan, dst_port_id, dst_vlan)
+            if (fd := _partly_deleted_circuit(members, fd_ends, ends, derived_fd)) is None:
+                if (changed := _changed_forwarding_domain(members, classifiers, ends, derived_fd)) is not None:
+                    raise NsiException(
+                        GenericRmError, f"The circuit was changed on the device: forwarding domain {changed}"
+                    )
+                return None
+            gone_classifiers = derived_classifiers & classifiers.keys()
+        used_elsewhere = {
+            name for other, group in by_fd.items() if other != fd for fp in group for name in fp["classifiers"]
+        }
+        return {
+            "fd": fd,
+            "flow_points": {fp["name"] for fp in members[fd]},
+            "classifiers": ({name for fp in members[fd] for name in fp["classifiers"]} | gone_classifiers)
+            - used_elsewhere,
         }
 
-        # Filter out only forwarding domains that have two flow points
-        fds = {fd_name: fd for fd_name, fd in fds.items() if len(fd["flow_points"]) == 2}
-
-        # NOTE: There is option to filter classifiers, flow points and
-        # forwarding domains based on their name.
-
-        """
-        Example of fds key/value after parsing:
-          "FD-opennsa-19-20-111-111": {
-            "name": "FD-opennsa-19-20-111-111",
-            "flow_points": {
-              "FP-opennsa-19-111": {
-                "name": "FP-opennsa-19-111",
-                "admin_state": false,
-                "port": "19",
-                "fd": "FD-opennsa-19-20-111-111",
-                "classifiers": [
-                  "CL-opennsa-19-111"
-                ]
-              },
-              "FP-opennsa-20-111": {
-                "name": "FP-opennsa-20-111",
-                "admin_state": true,
-                "port": "20",
-                "fd": "FD-opennsa-19-20-111-111",
-                "classifiers": [
-                  "CL-opennsa-20-111"
-                ]
-              }
-            }
-          }
-        """
-
-        # Forming lookup table
-        lookup = {}
-        for _, fd in fds.items():
-            _fps = list(fd["flow_points"].values())
-            port1 = _fps[0]["port"]
-            port2 = _fps[1]["port"]
-            vlan1 = classifiers[_fps[0]["classifiers"][0]]["vlan"]
-            vlan2 = classifiers[_fps[1]["classifiers"][0]]["vlan"]
-            values = {
-                "fd": fd["name"],
-                "flow_points": set(fd["flow_points"].keys()),
-                "classifiers": {e for fp in fd["flow_points"].values() for e in fp["classifiers"]},
-            }
-            lookup[(port1, vlan1, port2, vlan2)] = values
-            lookup[(port2, vlan2, port1, vlan1)] = values
-
-        return lookup
-
+    @_serialized
     def activate(
         self,
         connection_id: UUID,
@@ -705,15 +840,13 @@ class Backend(BaseBackend):
         if not src_vlan == dst_vlan:
             raise NsiException(GenericRmError, "VLANs must match")
 
-        _src_stp = self._get_stp_id(src_port_id, src_vlan)
-        _dst_stp = self._get_stp_id(dst_port_id, dst_vlan)
-        forwarding_domain = "opennsa-{src_stp}-{dst_stp}-{src_vlan}-{dst_vlan}".format(
-            src_stp=_src_stp, dst_stp=_dst_stp, src_vlan=src_vlan, dst_vlan=dst_vlan
-        )
-        src_classifier = "opennsa-{stp}-{vlan}".format(stp=_src_stp, vlan=src_vlan)
-        dst_classifier = "opennsa-{stp}-{vlan}".format(stp=_dst_stp, vlan=dst_vlan)
-        src_flow_point = "opennsa-{stp}-{vlan}".format(stp=_src_stp, vlan=src_vlan)
-        dst_flow_point = "opennsa-{stp}-{vlan}".format(stp=_dst_stp, vlan=dst_vlan)
+        _src_stp, _dst_stp = self._get_stp_ids(src_port_id, src_vlan, dst_port_id, dst_vlan)
+        forwarding_domain = _forwarding_domain_name(_src_stp, _dst_stp, src_vlan, dst_vlan)
+        src_classifier = src_flow_point = _object_name(_src_stp, src_vlan)
+        dst_classifier = dst_flow_point = _object_name(_dst_stp, dst_vlan)
+
+        # A session that died while idle must not fail the first edit: that ends in the final ActivateFailed
+        self._read_device()
 
         # Create classifiers
         self._create_classifier(name=src_classifier, vlan=src_vlan)
@@ -756,6 +889,7 @@ class Backend(BaseBackend):
         )
         return circuit_id
 
+    @_serialized
     def deactivate(
         self,
         connection_id: UUID,
@@ -766,7 +900,12 @@ class Backend(BaseBackend):
         dst_vlan: int,
         circuit_id: str,
     ) -> None:
-        """Deactivate resources on the device, instead of deleting."""
+        """Deactivate resources on the device, instead of deleting.
+
+        A circuit that is no longer on the device is down, so deactivate succeeds. That is the case for the
+        deactivate that follows a terminate, which deleted the circuit. A device that cannot be read is
+        not the same as a circuit that is not there: that fails.
+        """
         self.log.info(
             "Lookup for the link to deactivate",
             src_port_id=src_port_id,
@@ -774,17 +913,16 @@ class Backend(BaseBackend):
             src_vlan=src_vlan,
             dst_vlan=dst_vlan,
         )
-        try:
-            circuit = self._get_lookup()[(src_port_id, src_vlan, dst_port_id, dst_vlan)]
-        except KeyError:
+        circuit = self._get_circuit(src_port_id, src_vlan, dst_port_id, dst_vlan)
+        if circuit is None:
             self.log.warning(
-                "No such circuit exists",
+                "No such circuit exists, nothing to deactivate",
                 src_port_id=src_port_id,
                 dst_port_id=dst_port_id,
                 src_vlan=src_vlan,
                 dst_vlan=dst_vlan,
             )
-            raise NsiException(GenericRmError, "No such circuit exists") from None
+            return
 
         # Disable flow points
         for fp in circuit["flow_points"]:
@@ -819,11 +957,22 @@ class Backend(BaseBackend):
 
         Without a circuit_id the connection was never activated, so there is nothing to delete. A circuit
         that is no longer on the device was already deleted, e.g. by an earlier terminate whose reply was
-        lost, so terminate succeeds: it is idempotent and can be retried.
+        lost, so terminate succeeds: it is idempotent and can be retried. One that is only partly there, after a
+        terminate that failed on a device without a candidate datastore, is deleted by what remains.
         """
         if not circuit_id:
             self.log.info("Connection was never activated, nothing to delete", connection_id=str(connection_id))
             return
+        self._delete_circuit(src_port_id, src_vlan, dst_port_id, dst_vlan, circuit_id)
+
+    @_serialized
+    def _delete_circuit(
+        self, src_port_id: str, src_vlan: int, dst_port_id: str, dst_vlan: int, circuit_id: str
+    ) -> None:
+        """Delete the circuit between two ends, if the device has it.
+
+        The part of ``terminate`` that uses the device. A connection that never activated does not wait for the lock.
+        """
         self.log.info(
             "Lookup for the link to delete",
             src_port_id=src_port_id,
@@ -831,7 +980,7 @@ class Backend(BaseBackend):
             src_vlan=src_vlan,
             dst_vlan=dst_vlan,
         )
-        circuit = self._get_lookup().get((src_port_id, src_vlan, dst_port_id, dst_vlan))
+        circuit = self._get_circuit(src_port_id, src_vlan, dst_port_id, dst_vlan)
         if circuit is None:
             self.log.warning(
                 "No such circuit exists, nothing to delete",
@@ -926,8 +1075,7 @@ if __name__ == "__main__":
         self._settings = BackendSettings(_env_file=(env_file := find_file("ciena8190.env")))  # type: ignore[call-arg]
         self.log.info("Read backend properties", path=str(env_file))
         self._manager = None
-        self._capabilities = None
-        self._is_candidate_flag = None
+        self._lock = RLock()
 
     Backend.__init__ = __init__  # type: ignore[method-assign]
     backend = Backend()
