@@ -57,7 +57,7 @@ Four FSMs in `connection/fsm.py` govern each connection's lifecycle, all inherit
 
 A terminate that fails in the NRM leaves the reservation `Terminating`. A new terminate for it is
 accepted and re-runs `TerminateJob`, at most one queued or running per connection, so a requester
-can retry. That relies on every backend's `terminate` being idempotent: `ciena8190` treats a circuit
+can retry. That relies on every backend's `terminate` being idempotent: `ciena8190` and `nso` treat a circuit
 that is no longer on the device as already deleted. Terminate of a `Terminated` reservation stays
 `InvalidTransition` (00201) with a `lifecycleState` variable, and of an unknown connection id
 `ReservationNonExistent` (00203); an aggregator can read both as "nothing left to terminate", so
@@ -78,7 +78,8 @@ the same moment can both pass `_find_repeat`; the second then fails to register.
 Once the NRM holds the circuit, a backend's `activate` must return its id and not raise.
 `ActivateFailed` is final and stores no circuit id, and terminate only deactivates `Activated` or
 `AutoEnd`, so a circuit created by a failed activate stays in the NRM until someone removes it by hand.
-`wfo` follows this; the other backends have not been checked against it.
+`wfo` and `nso` follow this; `ciena8190` has not been checked against it. `nso` also deletes such a circuit
+in `terminate`.
 
 `wfo` polls the workflow process with a deadline and retries a failed poll; `GIVE_UP_STATUSES` are the
 statuses that end a wait. A wait that gives up leaves a live process in the orchestrator: a create can
@@ -101,6 +102,10 @@ kept each call's fields on the shared logger, so later lines carried another cal
 `subscription_id`.
 
 `wfo` talks to any orchestrator-core Workflow Orchestrator: workflows and domain models over REST, subscription lookups (STP list by product tag, circuit status for the health check) over GraphQL. Do not use `/api/subscriptions/search` for lookups: it reads the `subscriptions_search` materialized view, whose refresh core throttles to once per 120 s, so a subscription that went active within that window stays indexed as `provisioning` until the next write. Everything except the create form (`_create_form`) and the STP mapping (`_stp_from_domain_model`) is product-agnostic; site-specific products subclass those two methods in a module on `PYTHONPATH`. Its settings live in `wfo.env` with a `wfo_` env prefix. Its `modify_note` step is best-effort, per the activate contract. It caches the OIDC access token (not when `expires_in` is missing), without a lock; a 401 for a cached token drops it and retries the request once.
+
+`nso` talks RESTCONF through `nso_client`; `_call` turns every NSO failure into `NsiException(GenericRmError)`. After a failed create it reads the service and keeps one with the requested route and bandwidth (activate contract); another service with that id is not adopted, because a terminate would delete it. When the answer was lost or NSO cannot be asked, `the service may exist or still appear in NSO` is logged with the circuit id. A service that is not in NSO counts as deleted, so a repeated `deactivate` or `terminate` succeeds. `terminate` deletes by circuit id whatever the data plane state, so a service that a failed activate or deactivate left behind goes there, and a failure leaves the reservation `Terminating` for a retry (terminate contract); a failed `deactivate` is not retried and ends in the final `DeactivateFailed`. Both read the service first, with the client for writes, as a read that times out too soon would fail a deactivate for good, and compare the route: another service's is left alone by `terminate` and fails `deactivate`, which would otherwise confirm a circuit that is still up. The bandwidth is not compared, as `nso` does not implement `modify` and a bandwidth change of an active connection never reaches it; a service whose route cannot be read is deleted. Without a circuit id, which provision allocates, they do not contact NSO and `health_check` fails. A terminate that failed after NSO carried it out leaves `Terminating` with the service gone, which `HealthCheckJob` leaves alone, as it only checks `Created` reservations, until the retry.
+
+"Not in NSO" is a 404 with a RESTCONF Content-Type (`application/yang-data`): the 404 of an ingress is an error, as taking it for gone would end every connection for good. So reads do not use `NSOClient.get`, which turns any 404 into `None`. `health_check` calls a service unhealthy only after `nso_health_check_misses` (3) checks in a row find it missing, as that ends the connection for good and a 404 can also come from an NSO without its service model; an error raises and does not count. Reads use a second client (`nso_query_timeout`, 12 s) because the writes wait up to 120 s and `HealthCheckJob` checks connections one by one. Circuit ids are `nso_circuit_id_prefix` plus a number: the highest in the `connections` table or handed out last, plus one, under a lock; ids of another form are skipped. Not tested against NSO: that a 404 on a service means it was deleted and has a RESTCONF Content-Type, whether the 404 for an unknown path differs from it (the miss count stands in until that is known), that a failed create leaves no service, and the shape of a service in a read answer, which the adoption and the ownership check compare.
 
 ### Custom Build Backend
 
