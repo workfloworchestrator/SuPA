@@ -7,6 +7,8 @@ and base-image updates are not listed, except for security fixes.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-08
+
 ### Changed
 
 - The wfo backend waits `wfo_read_timeout` (default 12 s) for a GraphQL query (health check, topology,
@@ -521,7 +523,8 @@ No changes since 0.3.6.
         - ReserveCommitConfirmed
         - ReserveAbortConfirmed
 
-[Unreleased]: https://github.com/workfloworchestrator/SuPA/compare/0.7.0...HEAD
+[Unreleased]: https://github.com/workfloworchestrator/SuPA/compare/0.7.1...HEAD
+[0.7.1]: https://github.com/workfloworchestrator/SuPA/compare/0.7.0...0.7.1
 [0.7.0]: https://github.com/workfloworchestrator/SuPA/compare/0.6.6...0.7.0
 [0.6.6]: https://github.com/workfloworchestrator/SuPA/compare/0.6.5...0.6.6
 [0.6.5]: https://github.com/workfloworchestrator/SuPA/compare/0.6.4...0.6.5
