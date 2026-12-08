@@ -498,6 +498,19 @@ class Backend(BaseBackend):
         """Return the appropriate target datastore."""
         return Ciena8190.CANDIDATE if self._is_candidate() else Ciena8190.RUNNING
 
+    def _write(self, what: str, operation: str, **kwargs: Any) -> None:
+        """Run a NETCONF operation that changes the device. A failure discards the candidate datastore and raises."""
+        try:
+            self._call(operation, **kwargs)
+        except Exception as e:
+            self.log.warning("Failed to %s", what, reason=str(e))
+            self._discard()
+            raise NsiException(GenericRmError, f"Failed to {what}") from e
+
+    def _edit(self, what: str, config: str) -> None:
+        """Apply an edit to the target datastore, see ``_write``."""
+        self._write(what, "edit_config", target=self._get_target(), config=config)
+
     def _create_classifier(
         self,
         name: str,
@@ -505,16 +518,7 @@ class Backend(BaseBackend):
     ) -> None:
         """Create a classifier on the device."""
         self.log.info("Creating source classifier", name=name, vlan=vlan)
-        try:
-            self._call(
-                "edit_config",
-                target=self._get_target(),
-                config=Ciena8190.create_classifier(name=name, vlan=vlan),
-            )
-        except Exception as e:
-            self.log.warning("Failed to create source classifier", reason=str(e))
-            self._discard()
-            raise NsiException(GenericRmError, "Failed to create source classifier") from e
+        self._edit("create source classifier", Ciena8190.create_classifier(name=name, vlan=vlan))
         self.log.info("Source classifier created successfully", name=name, vlan=vlan)
 
     def _create_forwarding_domain(
@@ -524,16 +528,7 @@ class Backend(BaseBackend):
     ) -> None:
         """Create a forwarding domain on the device."""
         self.log.info("Creating forwarding domain", name=name)
-        try:
-            self._call(
-                "edit_config",
-                target=self._get_target(),
-                config=Ciena8190.create_forwarding_domain(name=name, description=description),
-            )
-        except Exception as e:
-            self.log.warning("Failed to create forwarding domain", reason=str(e))
-            self._discard()
-            raise NsiException(GenericRmError, "Failed to create forwarding domain") from e
+        self._edit("create forwarding domain", Ciena8190.create_forwarding_domain(name=name, description=description))
         self.log.info("Forwarding domain created successfully", name=name)
 
     def _create_flow_point(
@@ -546,22 +541,10 @@ class Backend(BaseBackend):
     ) -> None:
         """Create a flow point on the device."""
         self.log.info("Creating flow point", name=name, fd=fd, port=port, classifier=classifier)
-        try:
-            self._call(
-                "edit_config",
-                target=self._get_target(),
-                config=Ciena8190.create_flow_point(
-                    name=name,
-                    description=description,
-                    fd=fd,
-                    port=port,
-                    classifier=classifier,
-                ),
-            )
-        except Exception as e:
-            self.log.warning("Failed to create flow point", reason=str(e))
-            self._discard()
-            raise NsiException(GenericRmError, "Failed to create flow point") from e
+        self._edit(
+            "create flow point",
+            Ciena8190.create_flow_point(name=name, description=description, fd=fd, port=port, classifier=classifier),
+        )
         self.log.info(
             "Flow point created successfully",
             name=name,
@@ -573,12 +556,7 @@ class Backend(BaseBackend):
     def _validate(self) -> None:
         """Validate the candidate configuration on the device."""
         self.log.info("Validating configuration")
-        try:
-            self._call("validate", source=self._get_target())
-        except Exception as e:
-            self.log.warning("Failed to validate the configuration", reason=str(e))
-            self._discard()
-            raise NsiException(GenericRmError, "Failed to validate the configuration") from e
+        self._write("validate the configuration", "validate", source=self._get_target())
         self.log.info("Configuration validated successfully")
 
     def _discard(self) -> None:
@@ -599,12 +577,7 @@ class Backend(BaseBackend):
         """Commit the candidate configuration on the device."""
         if self._is_candidate():
             self.log.info("Committing configuration")
-            try:
-                self._call("commit")
-            except Exception as e:
-                self.log.warning("Failed to commit the configuration", reason=str(e))
-                self._discard()
-                raise NsiException(GenericRmError, "Failed to commit the configuration") from e
+            self._write("commit the configuration", "commit")
             self.log.info("Configuration committed successfully")
 
     def _parse_classifiers(self) -> dict:
@@ -715,53 +688,25 @@ class Backend(BaseBackend):
     def _delete_classifier(self, name: str) -> None:
         """Delete a classifier on the device."""
         self.log.info("Deleting classifier", name=name)
-        try:
-            self._call("edit_config", target=self._get_target(), config=Ciena8190.delete_classifier(name=name))
-        except Exception as e:
-            self.log.warning("Failed to delete classifier", reason=str(e))
-            self._discard()
-            raise NsiException(GenericRmError, "Failed to delete classifier") from e
+        self._edit("delete classifier", Ciena8190.delete_classifier(name=name))
         self.log.info("Classifier deleted successfully", name=name)
 
     def _delete_forwarding_domain(self, name: str) -> None:
         """Delete a forwarding domain on the device."""
         self.log.info("Deleting forwarding domain", name=name)
-        try:
-            self._call(
-                "edit_config",
-                target=self._get_target(),
-                config=Ciena8190.delete_forwarding_domain(name=name),
-            )
-        except Exception as e:
-            self.log.warning("Failed to delete forwarding domain", reason=str(e))
-            self._discard()
-            raise NsiException(GenericRmError, "Failed to delete forwarding domain") from e
+        self._edit("delete forwarding domain", Ciena8190.delete_forwarding_domain(name=name))
         self.log.info("Forwarding domain deleted successfully", name=name)
 
     def _delete_flow_point(self, name: str) -> None:
         """Delete a flow point on the device."""
         self.log.info("Deleting flow point", name=name)
-        try:
-            self._call("edit_config", target=self._get_target(), config=Ciena8190.delete_flow_point(name=name))
-        except Exception as e:
-            self.log.warning("Failed to delete flow point", reason=str(e))
-            self._discard()
-            raise NsiException(GenericRmError, "Failed to delete flow point") from e
+        self._edit("delete flow point", Ciena8190.delete_flow_point(name=name))
         self.log.info("Flow point deleted successfully", name=name)
 
     def _disable_flow_point(self, name: str) -> None:
         """Disable a flow point on the device."""
         self.log.info("Disabling flow point", name=name)
-        try:
-            self._call(
-                "edit_config",
-                target=self._get_target(),
-                config=Ciena8190.disable_flow_point(name=name),
-            )
-        except Exception as e:
-            self.log.warning("Failed to disable flow point", reason=str(e))
-            self._discard()
-            raise NsiException(GenericRmError, "Failed to disable flow point") from e
+        self._edit("disable flow point", Ciena8190.disable_flow_point(name=name))
         self.log.info("Flow point disabled successfully", name=name)
 
     def _derived_names(
