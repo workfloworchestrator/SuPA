@@ -16,7 +16,7 @@ jobs:
     container: ubuntu:latest@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
     services:
       postgres:
-        image: postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+        image: postgres:19-alpine@sha256:5486f5ec5895b1865a92723024e364ed90d09f3def5380251a0523df50608baa
         env:
           POSTGRES_USER: supa
           POSTGRES_PASSWORD: supa
