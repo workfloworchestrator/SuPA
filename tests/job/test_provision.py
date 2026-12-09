@@ -1,11 +1,16 @@
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from unittest.mock import MagicMock
 from uuid import UUID
+
+import pytest
+from apscheduler.jobstores.base import JobLookupError
 
 import tests.shared.state_machine as state_machine
 from supa.db.model import Reservation
 from supa.job.provision import ProvisionJob, ReleaseJob
 from supa.util.timestamp import current_timestamp
+from tests.shared.result import result_types
 
 
 def test_provision_job_provision_confirmed(
@@ -167,3 +172,28 @@ def test_release_job_trigger(connection_id: UUID, caplog: Any) -> None:
     release_job = ReleaseJob(connection_id)
     job_trigger = release_job.trigger()
     assert current_timestamp() - job_trigger.run_date < timedelta(seconds=5)  # more or less now
+
+
+@pytest.mark.parametrize("data_plane", ["auto_start", "auto_end"])
+def test_release_job_auto_job_already_dispatched(
+    connection_id: UUID,
+    connection: None,
+    releasing: None,
+    data_plane: str,
+    scheduler: MagicMock,
+    get_stub: None,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Test ReleaseJob still sends ReleaseConfirmed when the AutoStartJob or AutoEndJob is gone from the scheduler.
+
+    The scheduler drops a job when it dispatches it, before the job has changed the data plane state.
+    For AutoEnd the DeactivateJob must still be scheduled.
+    """
+    request.getfixturevalue(data_plane)
+    scheduler.remove_job.side_effect = JobLookupError("job")
+
+    ReleaseJob(connection_id).__call__()
+
+    assert state_machine.is_released(connection_id)
+    assert result_types(connection_id) == ["ReleaseConfirmed"]
+    assert scheduler.add_job.called == (data_plane == "auto_end")

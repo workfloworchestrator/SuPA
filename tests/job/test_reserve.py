@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
+from apscheduler.jobstores.base import JobLookupError
 
 import tests.shared.state_machine as state_machine
 from supa.connection.error import GenericRmError
@@ -586,3 +587,23 @@ def test_reserve_timeout_job_trigger(connection_id: UUID, caplog: Any) -> None:
     job_trigger = reserve_timeout_job.trigger()
     # more or less 30 seconds from now, FIXME: update test when timeout is configurable
     assert (current_timestamp() + timedelta(seconds=30) - job_trigger.run_date) < timedelta(seconds=5)
+
+
+@pytest.mark.parametrize("modification", ["modified_start_time", "modified_no_end_time"])
+def test_reserve_commit_job_auto_job_already_dispatched(
+    connection_id: UUID,
+    connection: None,
+    reserve_committing: None,
+    modification: str,
+    scheduler: MagicMock,
+    get_stub: None,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Test ReserveCommitJob still commits when the AutoStartJob or AutoEndJob to cancel is gone from the scheduler."""
+    request.getfixturevalue(modification)
+    scheduler.remove_job.side_effect = JobLookupError("job")
+
+    ReserveCommitJob(connection_id).__call__()
+
+    assert state_machine.is_reserve_start(connection_id)
+    assert scheduler.remove_job.called

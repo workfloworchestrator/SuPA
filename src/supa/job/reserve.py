@@ -58,7 +58,7 @@ from supa.db.model import (
 )
 from supa.db.utils import group_concat
 from supa.grpc_nsi.connection_requester_pb2 import ReserveConfirmedRequest, ReserveTimeoutRequest
-from supa.job.dataplane import AutoEndJob, AutoStartJob
+from supa.job.dataplane import AutoEndJob, AutoStartJob, cancel_auto_end, cancel_auto_start
 from supa.job.shared import Job, NsiException, register_notification, register_result
 from supa.util.bandwidth import format_bandwidth
 from supa.util.converter import (
@@ -569,7 +569,7 @@ class ReserveCommitJob(Job):
                         self.log.info(
                             "Reschedule auto start", job="AutoStartJob", start_time=new_start_time.isoformat()
                         )
-                        scheduler.remove_job(job_id=AutoStartJob(self.connection_id).job_id)
+                        cancel_auto_start(self.connection_id)
                         scheduler.add_job(
                             job := AutoStartJob(self.connection_id),
                             trigger=DateTrigger(run_date=new_start_time),
@@ -585,7 +585,7 @@ class ReserveCommitJob(Job):
                         if DataPlaneStateMachine.AutoEnd in dpsm.configuration:
                             dpsm.cancel_auto_end_request()
                             self.log.info("Cancel previous auto end")
-                            scheduler.remove_job(job_id=AutoEndJob(self.connection_id).job_id)
+                            cancel_auto_end(self.connection_id)
                         if DataPlaneStateMachine.Activated in dpsm.configuration and new_end_time != NO_END_DATE:
                             dpsm.auto_end_request()
                             self.log.info("Schedule new auto end", job="AutoEndJob", end_time=new_end_time.isoformat())

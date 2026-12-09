@@ -30,7 +30,7 @@ from supa.connection import requester
 from supa.connection.error import GenericInternalError, GenericServiceError, Variable
 from supa.connection.fsm import DataPlaneStateMachine, LifecycleStateMachine
 from supa.db.model import Connection, Reservation, connection_to_dict
-from supa.job.dataplane import AutoEndJob, AutoStartJob, DeactivateJob
+from supa.job.dataplane import AutoEndJob, DeactivateJob, cancel_auto_end, cancel_auto_start
 from supa.job.shared import Job, NsiException, register_notification, register_result
 from supa.util.converter import to_error_request, to_forced_end_event, to_generic_confirmed_request, to_header
 from supa.util.timestamp import current_timestamp
@@ -113,12 +113,10 @@ class TerminateJob(Job):
                     pass  # silently pass if no data plane related actions are required
                 else:
                     if previous_data_plane_state == DataPlaneStateMachine.AutoStart.value:
-                        self.log.info("Cancel auto start")
-                        scheduler.remove_job(job_id=AutoStartJob(self.connection_id).job_id)
+                        cancel_auto_start(self.connection_id)
                     else:  # previous data plane state is either AutoEnd or Activated
                         if previous_data_plane_state == DataPlaneStateMachine.AutoEnd.value:
-                            self.log.info("Cancel auto end")
-                            scheduler.remove_job(job_id=AutoEndJob(self.connection_id).job_id)
+                            cancel_auto_end(self.connection_id)
                 confirmed_request = to_generic_confirmed_request(reservation)
                 lsm.terminate_confirmed()
                 if circuit_id:

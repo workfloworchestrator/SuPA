@@ -12,10 +12,12 @@
 #  limitations under the License.
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import List, Type
 from uuid import UUID
 
 import structlog
+from apscheduler.jobstores.base import JobLookupError
 from apscheduler.triggers.date import DateTrigger
 from more_itertools import flatten
 from structlog.stdlib import BoundLogger
@@ -428,3 +430,29 @@ class AutoEndJob(Job):
         with db_session() as session:
             reservation = session.query(Reservation).filter(Reservation.connection_id == self.connection_id).one()
             return DateTrigger(run_date=reservation.schedule.end_time)
+
+
+def cancel_auto_start(connection_id: UUID) -> None:
+    """Cancel the scheduled :class:`AutoStartJob` of a connection, if the scheduler still has it.
+
+    APScheduler removes a job with a :class:`~apscheduler.triggers.date.DateTrigger` from the job store when it
+    dispatches it, before the job has run. A request that arrives in between still finds the data plane in
+    ``AutoStart``, but there is no job left to remove, and the job that is running then does the transition itself.
+    """
+    from supa import scheduler
+
+    logger.info("Cancel auto start", job="AutoStartJob", connection_id=str(connection_id))
+    with suppress(JobLookupError):
+        scheduler.remove_job(job_id=AutoStartJob(connection_id).job_id)
+
+
+def cancel_auto_end(connection_id: UUID) -> None:
+    """Cancel the scheduled :class:`AutoEndJob` of a connection, if the scheduler still has it.
+
+    See :func:`cancel_auto_start` for why the job can be gone while the data plane is still in ``AutoEnd``.
+    """
+    from supa import scheduler
+
+    logger.info("Cancel auto end", job="AutoEndJob", connection_id=str(connection_id))
+    with suppress(JobLookupError):
+        scheduler.remove_job(job_id=AutoEndJob(connection_id).job_id)

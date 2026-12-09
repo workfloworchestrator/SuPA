@@ -430,3 +430,26 @@ def test_health_check_job_trigger(caplog: Any) -> None:
     assert current_timestamp() + datetime.timedelta(
         seconds=settings.backend_health_check_interval
     ) - job_trigger.start_date < datetime.timedelta(seconds=5)  # with a marging of 5 seconds
+
+
+@pytest.mark.parametrize("data_plane", ["auto_start", "auto_end"])
+def test_terminate_job_auto_job_already_dispatched(
+    connection_id: UUID,
+    connection: None,
+    terminating: None,
+    data_plane: str,
+    scheduler: MagicMock,
+    get_stub: None,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Test TerminateJob still terminates when the AutoStartJob or AutoEndJob is gone from the scheduler.
+
+    The scheduler drops a job when it dispatches it, before the job has changed the data plane state.
+    """
+    request.getfixturevalue(data_plane)
+    scheduler.remove_job.side_effect = JobLookupError("job")
+
+    TerminateJob(connection_id).__call__()
+
+    assert state_machine.is_terminated(connection_id)
+    assert result_types(connection_id) == ["TerminateConfirmed"]

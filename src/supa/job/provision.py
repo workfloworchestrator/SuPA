@@ -25,7 +25,7 @@ from supa.connection import requester
 from supa.connection.error import GenericConnectionError, GenericInternalError, InvalidTransition, Variable
 from supa.connection.fsm import DataPlaneStateMachine, LifecycleStateMachine, ProvisionStateMachine
 from supa.db.model import Connection, Reservation, Schedule, connection_to_dict
-from supa.job.dataplane import ActivateJob, AutoEndJob, AutoStartJob, DeactivateJob
+from supa.job.dataplane import ActivateJob, AutoStartJob, DeactivateJob, cancel_auto_end, cancel_auto_start
 from supa.job.shared import Job, NsiException, register_result
 from supa.util.converter import to_error_request, to_generic_confirmed_request, to_header
 from supa.util.timestamp import current_timestamp
@@ -302,12 +302,10 @@ class ReleaseJob(Job):
             stub.Error(error_request)
         else:  # release successful
             if previous_data_plane_state == DataPlaneStateMachine.AutoStart.value:
-                self.log.info("Cancel auto start")
-                scheduler.remove_job(job_id=AutoStartJob(self.connection_id).job_id)
+                cancel_auto_start(self.connection_id)
             else:  # previous data plane state is either AutoEnd or Activated
                 if previous_data_plane_state == DataPlaneStateMachine.AutoEnd.value:
-                    self.log.info("Cancel auto end")
-                    scheduler.remove_job(job_id=AutoEndJob(self.connection_id).job_id)
+                    cancel_auto_end(self.connection_id)
                 self.log.info("Schedule deactivate", job="DeactivateJob")
                 scheduler.add_job(job := DeactivateJob(self.connection_id), trigger=job.trigger(), id=job.job_id)
             self.log.debug("Sending message", method="ReleaseConfirmed", message=confirmed_request)

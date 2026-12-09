@@ -7,6 +7,13 @@ and base-image updates are not listed, except for security fixes.
 
 ## [Unreleased]
 
+### Fixed
+
+- A terminate, release or commit that cancels the scheduled `AutoStartJob` or `AutoEndJob` no longer fails when
+  the scheduler already dropped that job. APScheduler removes a job from its store when it dispatches it, before
+  the job has run, so a request in that window got no reply and left the connection `Terminating`, or the data
+  plane `Deactivating` after a release, until the next restart (#628).
+
 ## [0.7.1] - 2026-12-08
 
 ### Changed
