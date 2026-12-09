@@ -7,6 +7,12 @@ and base-image updates are not listed, except for security fixes.
 
 ## [Unreleased]
 
+### Fixed
+
+- A failed job whose exception has no `details()`, such as a database error or a bug, is logged with its type,
+  message and traceback. Before, the error listener raised `AttributeError` and the failure left no trace in the log.
+  A job id without a connection id is logged with its job name too (#616).
+
 ## [0.7.1] - 2026-12-08
 
 ### Changed

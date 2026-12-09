@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Literal, Union
 from urllib.parse import urlparse
 
+import grpc
 import pytz
 import structlog
 from apscheduler.events import EVENT_JOB_ERROR, JobExecutionEvent
@@ -465,12 +466,29 @@ eg. after command line processing.
 
 
 def _job_error_event_listener(event: JobExecutionEvent) -> None:
-    """Catch job execution errors and log warning."""
-    try:
-        job, connection_id = event.job_id.split("=")
-        logger.warning(event.exception.details(), job=job, connection_id=connection_id)
-    except ValueError:
-        logger.error(event.exception.details())
+    """Catch job execution errors and log warning.
+
+    A gRPC error is logged with its ``details()``.
+    Any other exception, such as a database error or a bug, has no ``details()``,
+    so it is logged with its type and message, and with the traceback that APScheduler captured.
+    A job id without a connection id, such as ``HealthCheckJob``, is logged as an error with its job name.
+    """
+    job, separator, connection_id = event.job_id.partition("=")
+    fields: dict[str, str] = {"job": job}
+    if separator:
+        fields["connection_id"] = connection_id
+    exception = event.exception
+    match exception:
+        case grpc.RpcError() if callable(getattr(exception, "details", None)):
+            message = str(exception.details())
+        case _:
+            message = f"{type(exception).__name__}: {exception}"
+            if event.traceback:
+                fields["traceback"] = event.traceback
+    if separator:
+        logger.warning(message, **fields)
+    else:
+        logger.error(message, **fields)
 
 
 def init_app(with_scheduler: bool = True) -> None:
