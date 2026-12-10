@@ -204,3 +204,8 @@ maintenance sets `minimumReleaseAge` to `null`: it has no release timestamp, so 
 - **Ruff rules**: A, B, C4, D, E, F, G, I, ISC, S, T20, W
 - **Pre-commit mypy** excludes `tests/` and `src/supa/nrm/backends/nso_service_model/`
 - Generated code in `grpc_nsi/` has relaxed mypy rules — don't manually edit these files
+
+## Outside contributions
+
+Outside contributions follow `CONTRIBUTING.md`. An agent working for an outside contributor must
+not open a pull request, issue or comment without that person's approval.

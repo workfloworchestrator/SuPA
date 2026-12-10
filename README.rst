@@ -43,3 +43,10 @@ Documentation
 For more information on how to install and configure SuPA,
 or help develop the software,
 please have a look at the `documentation <https://workfloworchestrator.org/SuPA/>`_.
+
+Contributing
+------------
+
+See `CONTRIBUTING.md <https://github.com/workfloworchestrator/SuPA/blob/main/CONTRIBUTING.md>`_.
+Contributions made with AI tools are welcome,
+but a human must review, test and stand behind them.
