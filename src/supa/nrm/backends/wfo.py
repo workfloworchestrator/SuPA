@@ -13,8 +13,8 @@
 """Backend for a Workflow Orchestrator (orchestrator-core).
 
 The transport, OAuth2, process polling and subscription lookups are generic: they only use
-endpoints that orchestrator-core ships.  Two methods carry the shape of *your* orchestrator's
-product and workflows; override them in a module on ``PYTHONPATH`` and set ``backend=my_wfo``::
+endpoints that orchestrator-core ships.  The create form and the STP query carry the shape of *your*
+orchestrator's product and workflows; override them in a module on ``PYTHONPATH`` and set ``backend=my_wfo``::
 
     # my_wfo.py
     from typing import Any, Dict, List
@@ -40,13 +40,17 @@ product and workflows; override them in a module on ``PYTHONPATH`` and set ``bac
                 {},  # summary form
             ]
 
-        def _stp_from_domain_model(self, domain_model: Dict[str, Any]) -> STP:
-            stp = domain_model["stp"]
+        # The product part of the topology query: SuPA asks for it on every STP subscription.
+        STP_FIELDS = "... on ServiceTerminationPointSubscription { stp { stpId stpName capacity labelGroup } }"
+
+        def _stp_from_subscription(self, subscription: Dict[str, Any]) -> STP:
+            # One entry of the query result: ``subscriptionId`` and the fields of ``STP_FIELDS``.
+            stp = subscription["stp"]
             return STP(
-                stp_id=stp["stp_id"],
-                port_id=domain_model["subscription_id"],
-                vlans=stp["label_group"],
-                description=stp["stp_name"],
+                stp_id=stp["stpId"],
+                port_id=subscription["subscriptionId"],
+                vlans=stp["labelGroup"],
+                description=stp["stpName"],
                 bandwidth=stp["capacity"],
             )
 
@@ -74,8 +78,10 @@ from supa.job.shared import NsiException
 from supa.nrm.backend import STP, BaseBackend
 from supa.util.find import find_file
 from supa.util.timestamp import current_timestamp
+from supa.util.vlan import VlanRanges
 
-GRAPHQL_PAGE_SIZE = 100
+GRAPHQL_PAGE_SIZE = 25
+"""STPs per topology query; core builds all their domain models before it answers, within one ``read_timeout``."""
 
 POLL_INTERVAL = 3
 """Seconds between two polls of a process, and the first delay after a failed poll."""
@@ -106,10 +112,14 @@ starts. Any other status, known or not, is polled until ``completed`` or the dea
 STP_SUBSCRIPTIONS_QUERY = """
 query StpSubscriptions($filterBy: [GraphqlFilter!], $first: Int!, $after: Int!) {
   subscriptions(filterBy: $filterBy, sortBy: [{field: "subscriptionId", order: ASC}], first: $first, after: $after) {
-    page { subscriptionId }
+    page { subscriptionId %s }
     pageInfo { hasNextPage }
   }
 }
+"""
+"""The STP query; ``%s`` takes the product fragment :attr:`Backend.STP_FIELDS`.
+
+Never add ``search:``: that reads the search index, which lags, not the subscription tables.
 """
 
 SUBSCRIPTION_STATUS_QUERY = """
@@ -160,8 +170,21 @@ class BackendSettings(BaseSettings):
 class Backend(BaseBackend):
     """Backend interface to a workflow orchestrator.
 
-    Subclass this and override :meth:`_create_form` and :meth:`_stp_from_domain_model` to match
-    the products and workflows of your own orchestrator; see the module docstring for an example.
+    Subclass this and override :meth:`_create_form`, :attr:`STP_FIELDS` and :meth:`_stp_from_subscription`
+    to match the products and workflows of your own orchestrator; see the module docstring for an example.
+    """
+
+    STP_FIELDS = """
+        ... on NsistpSubscription {
+          settings {
+            topology stpId stpDescription isAliasIn isAliasOut exposeInTopology bandwidth
+            sap { vlanrange port { ... on BaseProductBlockType { ownerSubscriptionId } } }
+          }
+        }
+    """
+    """GraphQL inline fragment that selects the fields of an STP subscription; the default is the SURF NSISTP product.
+
+    ``port`` is a union of block types, all implementing ``BaseProductBlockType``.
     """
 
     # The cached token and the time.monotonic() at which to replace it; a tuple, so one assignment swaps both.
@@ -477,22 +500,22 @@ class Backend(BaseBackend):
             raise NsiException(GenericRmError, reason)
         return result["data"]
 
-    def _get_nsi_stp_subscription_ids(self) -> List[str]:
-        """Return the ids of the active subscriptions with one of the ``stp_tags`` product tags."""
+    def _get_stp_subscriptions(self) -> List[Dict[str, Any]]:
+        """Return the active subscriptions with one of the ``stp_tags`` product tags, with the ``STP_FIELDS``."""
+        query = STP_SUBSCRIPTIONS_QUERY % self.STP_FIELDS
         filter_by = [
             {"field": "tag", "value": self.backend_settings.stp_tags},
             {"field": "status", "value": "active"},
         ]
-        subscription_ids: List[str] = []
+        stp_subscriptions: List[Dict[str, Any]] = []
         has_next_page = True
         while has_next_page:
             subscriptions = self._graphql(
-                STP_SUBSCRIPTIONS_QUERY,
-                {"filterBy": filter_by, "first": GRAPHQL_PAGE_SIZE, "after": len(subscription_ids)},
+                query, {"filterBy": filter_by, "first": GRAPHQL_PAGE_SIZE, "after": len(stp_subscriptions)}
             )["subscriptions"]
-            subscription_ids += [subscription["subscriptionId"] for subscription in subscriptions["page"]]
+            stp_subscriptions += subscriptions["page"]
             has_next_page = subscriptions["pageInfo"]["hasNextPage"]
-        return subscription_ids
+        return stp_subscriptions
 
     def _get_subscription_status(self, subscription_id: str) -> Optional[str]:
         """Return the lifecycle status of a subscription in lower case, ``None`` when the orchestrator has none."""
@@ -528,34 +551,47 @@ class Backend(BaseBackend):
             )
             return False
 
-    def _get_domain_model(self, subscription_id: str) -> Any:
-        """Fetch the domain model of a single subscription."""
-        return self._get_json(f"{self.backend_settings.base_url}/api/subscriptions/domain-model/{subscription_id}")
+    def _stp_from_subscription(self, subscription: Dict[str, Any]) -> STP:
+        """Map one subscription of the STP query onto an :class:`~supa.nrm.backend.STP`.
 
-    def _stp_from_domain_model(self, domain_model: Dict[str, Any]) -> STP:
-        """Map a subscription domain model onto an :class:`~supa.nrm.backend.STP`.
+        Reads the fields that :attr:`STP_FIELDS` selects. GraphQL returns ``vlanrange`` as
+        ``[[start, end], ...]``; SuPA wants the string form such as ``"4,10-14"``.
 
-        This reads the fields of a specific orchestrator product; override it to match yours.
+        Raises:
+            ValueError: Not a valid STP, such as no VLANs or VLANs out of range; :meth:`_get_topology` leaves it out.
         """
-        stp_settings = domain_model["settings"]
+        stp_settings = subscription["settings"]
+        sap = stp_settings["sap"]
+        if not (vlans := str(VlanRanges(sap["vlanrange"]))):
+            raise ValueError("no VLANs")
         return STP(
             topology=stp_settings["topology"],
-            stp_id=stp_settings["stp_id"],
-            port_id=stp_settings["sap"]["port"]["owner_subscription_id"],
-            vlans=stp_settings["sap"]["vlanrange"],
-            description=stp_settings["stp_description"],
-            is_alias_in=stp_settings["is_alias_in"],
-            is_alias_out=stp_settings["is_alias_out"],
+            stp_id=stp_settings["stpId"],
+            port_id=sap["port"]["ownerSubscriptionId"],
+            vlans=vlans,
+            description=stp_settings["stpDescription"],
+            is_alias_in=stp_settings["isAliasIn"],
+            is_alias_out=stp_settings["isAliasOut"],
             bandwidth=stp_settings["bandwidth"],
-            enabled=stp_settings["expose_in_topology"],
+            enabled=stp_settings["exposeInTopology"],
         )
+
+    def _stp_or_none(self, subscription: Dict[str, Any]) -> Optional[STP]:
+        """Map a subscription onto an STP; ``None`` for one that cannot be an STP, so it does not stop the others."""
+        try:
+            return self._stp_from_subscription(subscription)
+        except ValueError as exc:
+            self.log.warning(
+                "leaving out a subscription that is not a valid STP",
+                subscription_id=subscription.get("subscriptionId"),
+                reason=str(exc),
+            )
+            return None
 
     def _get_topology(self) -> List[STP]:
         self.log.debug("get topology from NRM")
-        return [
-            self._stp_from_domain_model(self._get_domain_model(subscription_id))
-            for subscription_id in self._get_nsi_stp_subscription_ids()
-        ]
+        stps = map(self._stp_or_none, self._get_stp_subscriptions())
+        return [stp for stp in stps if stp is not None]
 
     def activate(
         self,
