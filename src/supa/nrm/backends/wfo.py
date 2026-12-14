@@ -80,7 +80,8 @@ from supa.util.find import find_file
 from supa.util.timestamp import current_timestamp
 from supa.util.vlan import VlanRanges
 
-GRAPHQL_PAGE_SIZE = 100
+GRAPHQL_PAGE_SIZE = 25
+"""STPs per topology query; core builds all their domain models before it answers, within one ``read_timeout``."""
 
 POLL_INTERVAL = 3
 """Seconds between two polls of a process, and the first delay after a failed poll."""
@@ -552,14 +553,20 @@ class Backend(BaseBackend):
 
         This reads the fields that :attr:`STP_FIELDS` selects; override both to match your product. GraphQL
         returns ``vlanrange`` as ``[[start, end], ...]``, SuPA wants the string form such as ``"4,10-14"``.
+
+        Raises:
+            ValueError: The subscription cannot be an STP, such as one without VLANs or with VLANs out of range.
+                :meth:`_get_topology` logs it and leaves this STP out.
         """
         stp_settings = subscription["settings"]
         sap = stp_settings["sap"]
+        if not (vlans := VlanRanges(sap["vlanrange"])):
+            raise ValueError("no VLANs")
         return STP(
             topology=stp_settings["topology"],
             stp_id=stp_settings["stpId"],
             port_id=sap["port"]["ownerSubscriptionId"],
-            vlans=str(VlanRanges(sap["vlanrange"])),
+            vlans=str(vlans),
             description=stp_settings["stpDescription"],
             is_alias_in=stp_settings["isAliasIn"],
             is_alias_out=stp_settings["isAliasOut"],
@@ -567,9 +574,22 @@ class Backend(BaseBackend):
             enabled=stp_settings["exposeInTopology"],
         )
 
+    def _stp_or_none(self, subscription: Dict[str, Any]) -> Optional[STP]:
+        """Map a subscription onto an STP; ``None`` for one that cannot be an STP, so it does not stop the others."""
+        try:
+            return self._stp_from_subscription(subscription)
+        except ValueError as exc:
+            self.log.warning(
+                "leaving out a subscription that is not a valid STP",
+                subscription_id=subscription.get("subscriptionId"),
+                reason=str(exc),
+            )
+            return None
+
     def _get_topology(self) -> List[STP]:
         self.log.debug("get topology from NRM")
-        return [self._stp_from_subscription(subscription) for subscription in self._get_stp_subscriptions()]
+        stps = map(self._stp_or_none, self._get_stp_subscriptions())
+        return [stp for stp in stps if stp is not None]
 
     def activate(
         self,

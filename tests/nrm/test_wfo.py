@@ -6,9 +6,10 @@ These tests cover the outbound HTTP helpers that the topology refresh depends on
 ``post``/``get`` functions so no real HTTP traffic is made.
 """
 
+import re
 from datetime import datetime
 from itertools import chain, repeat
-from typing import Any, Callable, Dict, Generator, List, Optional, Sequence, Type
+from typing import Any, Callable, Dict, Generator, List, Optional, Sequence, Set, Type
 from unittest.mock import MagicMock, patch
 from uuid import UUID
 
@@ -455,7 +456,9 @@ def test_is_healthy_unknown_subscription_raises_nsi_exception() -> None:
             backend._is_healthy("sub-1")
 
 
-def stp_subscription(stp_id: str = "stp-1", vlanrange: Sequence[Sequence[int]] = ((100, 200),)) -> Dict[str, Any]:
+def stp_subscription(
+    stp_id: str = "stp-1", vlanrange: Optional[Sequence[Sequence[int]]] = ((100, 200),)
+) -> Dict[str, Any]:
     """Build an STP subscription as the default ``STP_FIELDS`` return it; GraphQL gives the VLANs as ranges."""
     return {
         "subscriptionId": f"sub-{stp_id}",
@@ -478,13 +481,38 @@ EXAMPLE_STP_SUBSCRIPTION = {
 }
 
 
-@pytest.mark.parametrize(
-    ("backend_class", "subscription"),
-    [
-        pytest.param(Backend, stp_subscription(), id="default-nsistp-product"),
-        pytest.param(ExampleBackend, EXAMPLE_STP_SUBSCRIPTION, id="subclass-overriding-the-query-and-mapping"),
-    ],
-)
+STP_BACKENDS = [
+    pytest.param(Backend, stp_subscription(), id="default-nsistp-product"),
+    pytest.param(ExampleBackend, EXAMPLE_STP_SUBSCRIPTION, id="subclass-overriding-the-query-and-mapping"),
+]
+"""Each backend class with a subscription as its ``STP_FIELDS`` return it."""
+
+
+def keys_of(value: Any) -> Set[str]:
+    """Return every key of the dicts in ``value``, however deeply nested."""
+    match value:
+        case dict():
+            return set(value).union(*map(keys_of, value.values()))
+        case list() | tuple():
+            return set().union(*map(keys_of, value))
+    return set()
+
+
+@pytest.mark.parametrize(("backend_class", "subscription"), STP_BACKENDS)
+def test_stp_query_selects_every_field_the_subscription_has(
+    backend_class: Type[Backend], subscription: Dict[str, Any]
+) -> None:
+    """The query selects every key of the subscription that the mapping reads, and its braces balance."""
+    backend = make_backend(backend_class, oauth2_active=False)
+    with patch("supa.nrm.backends.wfo.post", return_value=subscriptions_page([])) as mock_post:
+        backend._get_stp_subscriptions()
+    query = mock_post.call_args.kwargs["json"]["query"]
+    assert "%" not in query
+    assert query.count("{") == query.count("}")
+    assert keys_of(subscription) - set(re.findall(r"\w+", query)) == set()
+
+
+@pytest.mark.parametrize(("backend_class", "subscription"), STP_BACKENDS)
 def test_get_topology_builds_stp_list(backend_class: Type[Backend], subscription: Dict[str, Any]) -> None:
     """``_get_topology`` asks for the fields of the class and maps the answer onto an ``STP``.
 
@@ -519,6 +547,29 @@ def test_get_topology_formats_the_vlan_ranges_as_a_string(vlanrange: List[List[i
     with patch("supa.nrm.backends.wfo.post", return_value=subscriptions_page([stp_subscription(vlanrange=vlanrange)])):
         (stp,) = backend._get_topology()
     assert stp.vlans == vlans
+
+
+@pytest.mark.parametrize(
+    ("vlanrange", "reason"),
+    [
+        pytest.param([[1, 5000]], "out of range", id="out-of-range"),
+        pytest.param([], "no VLANs", id="empty"),
+        pytest.param(None, "no VLANs", id="null"),
+    ],
+)
+def test_get_topology_leaves_out_an_stp_without_valid_vlans(vlanrange: Optional[List[List[int]]], reason: str) -> None:
+    """One subscription with bad VLANs is logged and left out; it must not fail the refresh of the others."""
+    backend = make_backend(oauth2_active=False)
+    subscriptions = [stp_subscription("stp-1"), stp_subscription("stp-2", vlanrange), stp_subscription("stp-3")]
+    with (
+        structlog.testing.capture_logs() as logs,
+        patch("supa.nrm.backends.wfo.post", return_value=subscriptions_page(subscriptions)),
+    ):
+        stps = backend._get_topology()
+    assert [stp.stp_id for stp in stps] == ["stp-1", "stp-3"]
+    (warning,) = [log for log in logs if log["log_level"] == "warning"]
+    assert warning["subscription_id"] == "sub-stp-2"
+    assert reason in warning["reason"]
 
 
 def test_get_topology_costs_one_request_for_all_stps() -> None:
