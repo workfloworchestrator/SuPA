@@ -9,11 +9,11 @@ and base-image updates are not listed, except for security fixes.
 
 ### Changed
 
-- The wfo backend reads the topology in one GraphQL query per 25 STPs, not one request per STP (1.7 s
-  to 0.5 s for 16 STPs). Breaking for a subclass: override `STP_FIELDS` and `_stp_from_subscription`
-  instead of `_stp_from_domain_model`; the module docstring has an example.
-- The wfo backend logs and leaves out an STP subscription without VLANs or with VLANs out of range,
-  instead of failing the whole topology refresh. The STP is then disabled, like one that vanished.
+- **Breaking:** the wfo backend reads the topology in paged GraphQL queries, not one request per STP
+  (1.7 s to 0.5 s for 16 STPs). A subclass overrides `STP_FIELDS` and `_stp_from_subscription` instead
+  of `_stp_from_domain_model`; the module docstring has an example.
+- The wfo backend logs and leaves out an STP subscription without VLANs or with VLANs out of range.
+  The STP is then disabled, like one that vanished; before, it was published as the orchestrator gave it.
 
 ## [0.7.1] - 2026-12-08
 

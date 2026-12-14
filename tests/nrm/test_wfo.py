@@ -499,30 +499,20 @@ def keys_of(value: Any) -> Set[str]:
 
 
 @pytest.mark.parametrize(("backend_class", "subscription"), STP_BACKENDS)
-def test_stp_query_selects_every_field_the_subscription_has(
-    backend_class: Type[Backend], subscription: Dict[str, Any]
-) -> None:
-    """The query selects every key of the subscription that the mapping reads, and its braces balance."""
-    backend = make_backend(backend_class, oauth2_active=False)
-    with patch("supa.nrm.backends.wfo.post", return_value=subscriptions_page([])) as mock_post:
-        backend._get_stp_subscriptions()
-    query = mock_post.call_args.kwargs["json"]["query"]
-    assert "%" not in query
-    assert query.count("{") == query.count("}")
-    assert keys_of(subscription) - set(re.findall(r"\w+", query)) == set()
-
-
-@pytest.mark.parametrize(("backend_class", "subscription"), STP_BACKENDS)
 def test_get_topology_builds_stp_list(backend_class: Type[Backend], subscription: Dict[str, Any]) -> None:
     """``_get_topology`` asks for the fields of the class and maps the answer onto an ``STP``.
 
     Both the built-in product shape and a subclass that overrides ``STP_FIELDS`` and
-    ``_stp_from_subscription`` must produce the same ``STP``.
+    ``_stp_from_subscription`` must produce the same ``STP``. The query selects every key of the
+    subscription, so dropping a field from ``STP_FIELDS`` fails here, and its braces balance.
     """
     backend = make_backend(backend_class, oauth2_active=False)
     with patch("supa.nrm.backends.wfo.post", return_value=subscriptions_page([subscription])) as mock_post:
         stps = backend._get_topology()
-    assert backend_class.STP_FIELDS in mock_post.call_args.kwargs["json"]["query"]
+    query = mock_post.call_args.kwargs["json"]["query"]
+    assert backend_class.STP_FIELDS in query
+    assert query.count("{") == query.count("}")
+    assert keys_of(subscription) <= set(re.findall(r"\w+", query))
     assert len(stps) == 1
     stp = stps[0]
     assert stp.stp_id == "stp-1"

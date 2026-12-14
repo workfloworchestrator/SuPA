@@ -117,7 +117,10 @@ query StpSubscriptions($filterBy: [GraphqlFilter!], $first: Int!, $after: Int!) 
   }
 }
 """
-"""The STP query; ``%s`` takes the product fragment :attr:`Backend.STP_FIELDS`."""
+"""The STP query; ``%s`` takes the product fragment :attr:`Backend.STP_FIELDS`.
+
+Never add ``search:``: that reads the search index, which lags, not the subscription tables.
+"""
 
 SUBSCRIPTION_STATUS_QUERY = """
 query SubscriptionStatus($id: UUID!) {
@@ -551,22 +554,21 @@ class Backend(BaseBackend):
     def _stp_from_subscription(self, subscription: Dict[str, Any]) -> STP:
         """Map one subscription of the STP query onto an :class:`~supa.nrm.backend.STP`.
 
-        This reads the fields that :attr:`STP_FIELDS` selects; override both to match your product. GraphQL
-        returns ``vlanrange`` as ``[[start, end], ...]``, SuPA wants the string form such as ``"4,10-14"``.
+        Reads the fields that :attr:`STP_FIELDS` selects. GraphQL returns ``vlanrange`` as
+        ``[[start, end], ...]``; SuPA wants the string form such as ``"4,10-14"``.
 
         Raises:
-            ValueError: The subscription cannot be an STP, such as one without VLANs or with VLANs out of range.
-                :meth:`_get_topology` logs it and leaves this STP out.
+            ValueError: Not a valid STP, such as no VLANs or VLANs out of range; :meth:`_get_topology` leaves it out.
         """
         stp_settings = subscription["settings"]
         sap = stp_settings["sap"]
-        if not (vlans := VlanRanges(sap["vlanrange"])):
+        if not (vlans := str(VlanRanges(sap["vlanrange"]))):
             raise ValueError("no VLANs")
         return STP(
             topology=stp_settings["topology"],
             stp_id=stp_settings["stpId"],
             port_id=sap["port"]["ownerSubscriptionId"],
-            vlans=str(vlans),
+            vlans=vlans,
             description=stp_settings["stpDescription"],
             is_alias_in=stp_settings["isAliasIn"],
             is_alias_out=stp_settings["isAliasOut"],
