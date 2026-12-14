@@ -1,14 +1,14 @@
 """Unit tests for the WFO NRM backend topology/auth path.
 
 These tests cover the outbound HTTP helpers that the topology refresh depends on
-(``_retrieve_access_token``, ``_get_json``, ``_get_nsi_stp_subscription_ids``, ``_is_healthy`` and
+(``_retrieve_access_token``, ``_get_json``, ``_get_stp_subscriptions``, ``_is_healthy`` and
 ``_get_topology``).  All network access is mocked at the module-level ``requests``
 ``post``/``get`` functions so no real HTTP traffic is made.
 """
 
 from datetime import datetime
 from itertools import chain, repeat
-from typing import Any, Callable, Dict, Generator, List, Optional, Type
+from typing import Any, Callable, Dict, Generator, List, Optional, Sequence, Type
 from unittest.mock import MagicMock, patch
 from uuid import UUID
 
@@ -29,8 +29,11 @@ class ExampleBackend(Backend):
 
     Kept here verbatim so the published example is exercised by CI and cannot rot.  It maps onto
     an orchestrator whose product uses ``source_stp``/``service_speed`` on the create form and
-    ``stp_name``/``capacity``/``label_group`` on the STP block.
+    ``stpName``/``capacity``/``labelGroup`` on the STP block.
     """
+
+    # The product part of the topology query: SuPA asks for it on every STP subscription.
+    STP_FIELDS = "... on ServiceTerminationPointSubscription { stp { stpId stpName capacity labelGroup } }"
 
     def _create_form(
         self, src_port_id: str, src_vlan: int, dst_port_id: str, dst_vlan: int, bandwidth: int
@@ -49,13 +52,14 @@ class ExampleBackend(Backend):
             {},  # summary form
         ]
 
-    def _stp_from_domain_model(self, domain_model: Dict[str, Any]) -> STP:
-        stp = domain_model["stp"]
+    def _stp_from_subscription(self, subscription: Dict[str, Any]) -> STP:
+        # One entry of the query result: ``subscriptionId`` and the fields of ``STP_FIELDS``.
+        stp = subscription["stp"]
         return STP(
-            stp_id=stp["stp_id"],
-            port_id=domain_model["subscription_id"],
-            vlans=stp["label_group"],
-            description=stp["stp_name"],
+            stp_id=stp["stpId"],
+            port_id=subscription["subscriptionId"],
+            vlans=stp["labelGroup"],
+            description=stp["stpName"],
             bandwidth=stp["capacity"],
         )
 
@@ -343,18 +347,10 @@ def test_post_json_failure_raises_nsi_exception_with_reason(post_mock: Dict[str,
     assert exc_info.value.extra_info == reason
 
 
-def subscriptions_page(subscription_ids: List[str], has_next_page: bool = False) -> MagicMock:
-    """Build a GraphQL ``subscriptions`` response holding one page of subscription ids."""
+def subscriptions_page(subscriptions: List[Dict[str, Any]], has_next_page: bool = False) -> MagicMock:
+    """Build a GraphQL ``subscriptions`` response holding one page of subscriptions."""
     return make_response(
-        200,
-        {
-            "data": {
-                "subscriptions": {
-                    "page": [{"subscriptionId": subscription_id} for subscription_id in subscription_ids],
-                    "pageInfo": {"hasNextPage": has_next_page},
-                }
-            }
-        },
+        200, {"data": {"subscriptions": {"page": subscriptions, "pageInfo": {"hasNextPage": has_next_page}}}}
     )
 
 
@@ -363,11 +359,13 @@ def graphql_status(status: Optional[str]) -> MagicMock:
     return make_response(200, {"data": {"subscription": None if status is None else {"status": status}}})
 
 
-def test_get_nsi_stp_subscription_ids_filters_on_configured_tags() -> None:
-    """``_get_nsi_stp_subscription_ids`` queries GraphQL for active subscriptions with ``stp_tags``."""
+def test_get_stp_subscriptions_filters_on_configured_tags() -> None:
+    """``_get_stp_subscriptions`` queries GraphQL for active subscriptions with ``stp_tags``."""
     backend = make_backend(oauth2_active=False, stp_tags="MYSTP|MYSTPNL")
-    with patch("supa.nrm.backends.wfo.post", return_value=subscriptions_page(["sub-1"])) as mock_post:
-        assert backend._get_nsi_stp_subscription_ids() == ["sub-1"]
+    with patch(
+        "supa.nrm.backends.wfo.post", return_value=subscriptions_page([{"subscriptionId": "sub-1"}])
+    ) as mock_post:
+        assert backend._get_stp_subscriptions() == [{"subscriptionId": "sub-1"}]
     assert mock_post.call_args.kwargs["url"] == "http://nrm.test/api/graphql"
     assert mock_post.call_args.kwargs["json"]["variables"]["filterBy"] == [
         {"field": "tag", "value": "MYSTP|MYSTPNL"},
@@ -375,15 +373,23 @@ def test_get_nsi_stp_subscription_ids_filters_on_configured_tags() -> None:
     ]
 
 
-def test_get_nsi_stp_subscription_ids_follows_pages() -> None:
-    """``_get_nsi_stp_subscription_ids`` keeps fetching while ``hasNextPage``, offset by what it has."""
+def test_get_stp_subscriptions_follows_pages() -> None:
+    """``_get_stp_subscriptions`` keeps fetching while ``hasNextPage``, offset by what it has."""
     backend = make_backend(oauth2_active=False)
-    pages = [subscriptions_page(["sub-1", "sub-2"], has_next_page=True), subscriptions_page(["sub-3"])]
+    sub_1, sub_2, sub_3 = ({"subscriptionId": f"sub-{n}"} for n in (1, 2, 3))
+    pages = [subscriptions_page([sub_1, sub_2], has_next_page=True), subscriptions_page([sub_3])]
     with patch("supa.nrm.backends.wfo.post", side_effect=pages) as mock_post:
-        assert backend._get_nsi_stp_subscription_ids() == ["sub-1", "sub-2", "sub-3"]
+        assert backend._get_stp_subscriptions() == [sub_1, sub_2, sub_3]
     assert [call.kwargs["json"]["variables"]["after"] for call in mock_post.call_args_list] == [0, 2]
 
 
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(lambda backend: backend._graphql("query { version }", {}), id="graphql"),
+        pytest.param(lambda backend: backend._get_topology(), id="topology"),
+    ],
+)
 @pytest.mark.parametrize(
     "post_mock",
     [
@@ -395,12 +401,12 @@ def test_get_nsi_stp_subscription_ids_follows_pages() -> None:
         ),
     ],
 )
-def test_graphql_failure_raises_nsi_exception(post_mock: Dict[str, Any]) -> None:
-    """``_graphql`` raises ``NsiException`` on a transport error, an HTTP error or a GraphQL ``errors`` entry."""
+def test_graphql_failure_raises_nsi_exception(call: Callable[[Backend], Any], post_mock: Dict[str, Any]) -> None:
+    """A query raises ``NsiException`` on a transport error, an HTTP error or a GraphQL ``errors`` entry."""
     backend = make_backend(oauth2_active=False)
     with patch("supa.nrm.backends.wfo.post", **post_mock):
         with pytest.raises(NsiException):
-            backend._graphql("query { version }", {})
+            call(backend)
 
 
 @pytest.mark.parametrize(
@@ -449,44 +455,46 @@ def test_is_healthy_unknown_subscription_raises_nsi_exception() -> None:
             backend._is_healthy("sub-1")
 
 
-DOMAIN_MODEL = {
-    "settings": {
-        "topology": "topology",
-        "stp_id": "stp-1",
-        "sap": {"port": {"owner_subscription_id": "port-1"}, "vlanrange": "100-200"},
-        "stp_description": "Test STP",
-        "is_alias_in": None,
-        "is_alias_out": None,
-        "bandwidth": 1000,
-        "expose_in_topology": True,
+def stp_subscription(stp_id: str = "stp-1", vlanrange: Sequence[Sequence[int]] = ((100, 200),)) -> Dict[str, Any]:
+    """Build an STP subscription as the default ``STP_FIELDS`` return it; GraphQL gives the VLANs as ranges."""
+    return {
+        "subscriptionId": f"sub-{stp_id}",
+        "settings": {
+            "topology": "topology",
+            "stpId": stp_id,
+            "sap": {"port": {"ownerSubscriptionId": "port-1"}, "vlanrange": vlanrange},
+            "stpDescription": "Test STP",
+            "isAliasIn": None,
+            "isAliasOut": None,
+            "bandwidth": 1000,
+            "exposeInTopology": True,
+        },
     }
-}
 
-EXAMPLE_DOMAIN_MODEL = {
-    "subscription_id": "port-1",
-    "stp": {"stp_id": "stp-1", "stp_name": "Test STP", "label_group": "100-200", "capacity": 1000},
+
+EXAMPLE_STP_SUBSCRIPTION = {
+    "subscriptionId": "port-1",
+    "stp": {"stpId": "stp-1", "stpName": "Test STP", "labelGroup": "100-200", "capacity": 1000},
 }
 
 
 @pytest.mark.parametrize(
-    ("backend_class", "domain_model"),
+    ("backend_class", "subscription"),
     [
-        pytest.param(Backend, DOMAIN_MODEL, id="default-nsistp-product"),
-        pytest.param(ExampleBackend, EXAMPLE_DOMAIN_MODEL, id="subclass-overriding-the-mapping"),
+        pytest.param(Backend, stp_subscription(), id="default-nsistp-product"),
+        pytest.param(ExampleBackend, EXAMPLE_STP_SUBSCRIPTION, id="subclass-overriding-the-query-and-mapping"),
     ],
 )
-def test_get_topology_builds_stp_list(backend_class: Type[Backend], domain_model: Dict[str, Any]) -> None:
-    """``_get_topology`` maps a subscription's domain model onto an ``STP``.
+def test_get_topology_builds_stp_list(backend_class: Type[Backend], subscription: Dict[str, Any]) -> None:
+    """``_get_topology`` asks for the fields of the class and maps the answer onto an ``STP``.
 
-    Both the built-in product shape and a subclass that overrides ``_stp_from_domain_model``
-    must produce the same ``STP``.
+    Both the built-in product shape and a subclass that overrides ``STP_FIELDS`` and
+    ``_stp_from_subscription`` must produce the same ``STP``.
     """
     backend = make_backend(backend_class, oauth2_active=False)
-    with (
-        patch.object(backend, "_get_nsi_stp_subscription_ids", return_value=["sub-1"]),
-        patch.object(backend, "_get_json", return_value=domain_model),
-    ):
+    with patch("supa.nrm.backends.wfo.post", return_value=subscriptions_page([subscription])) as mock_post:
         stps = backend._get_topology()
+    assert backend_class.STP_FIELDS in mock_post.call_args.kwargs["json"]["query"]
     assert len(stps) == 1
     stp = stps[0]
     assert stp.stp_id == "stp-1"
@@ -495,6 +503,36 @@ def test_get_topology_builds_stp_list(backend_class: Type[Backend], domain_model
     assert stp.description == "Test STP"
     assert stp.bandwidth == 1000
     assert stp.enabled is True
+
+
+@pytest.mark.parametrize(
+    ("vlanrange", "vlans"),
+    [
+        pytest.param([[100, 200]], "100-200", id="range"),
+        pytest.param([[123, 123]], "123", id="single-vlan"),
+        pytest.param([[4, 4], [10, 14]], "4,10-14", id="several-ranges"),
+    ],
+)
+def test_get_topology_formats_the_vlan_ranges_as_a_string(vlanrange: List[List[int]], vlans: str) -> None:
+    """GraphQL returns ``[[start, end], ...]``; an ``STP`` holds the string form that the REST API gave."""
+    backend = make_backend(oauth2_active=False)
+    with patch("supa.nrm.backends.wfo.post", return_value=subscriptions_page([stp_subscription(vlanrange=vlanrange)])):
+        (stp,) = backend._get_topology()
+    assert stp.vlans == vlans
+
+
+def test_get_topology_costs_one_request_for_all_stps() -> None:
+    """The STPs come from one GraphQL POST, not one more GET per STP."""
+    backend = make_backend(oauth2_active=False)
+    subscriptions = [stp_subscription(stp_id=f"stp-{n}") for n in range(5)]
+    with (
+        patch("supa.nrm.backends.wfo.post", return_value=subscriptions_page(subscriptions)) as mock_post,
+        patch("supa.nrm.backends.wfo.get") as mock_get,
+    ):
+        stps = backend._get_topology()
+    assert [stp.stp_id for stp in stps] == [f"stp-{n}" for n in range(5)]
+    assert mock_post.call_count == 1
+    mock_get.assert_not_called()
 
 
 NO_ANSWER_TO_START = "no answer to the start of a workflow, the process may exist"
@@ -581,17 +619,6 @@ def test_create_form_override_is_used_by_workflow_create() -> None:
         "destination_vlan": 200,
         "service_speed": 1000,
     }
-
-
-def test_get_topology_domain_model_non_200_raises_nsi_exception() -> None:
-    """``_get_topology`` raises ``NsiException`` when a domain-model fetch fails."""
-    backend = make_backend(oauth2_active=False)
-    with (
-        patch.object(backend, "_get_nsi_stp_subscription_ids", return_value=["sub-1"]),
-        patch("supa.nrm.backends.wfo.get", return_value=make_response(404)),
-    ):
-        with pytest.raises(NsiException):
-            backend._get_topology()
 
 
 def test_topology_delegates_to_get_topology() -> None:
