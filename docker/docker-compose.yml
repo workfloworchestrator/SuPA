@@ -3,7 +3,7 @@ services:
   # SuPA
   #
   supa:
-    image: ghcr.io/workfloworchestrator/supa:latest@sha256:9d570c74d7a17aef4eb65470476c97c6770c993080702384b05634bc09da1f3a
+    image: ghcr.io/workfloworchestrator/supa:latest@sha256:1f438d19a3d33a76849428cf64ec5251b3c60da9b52f4a79738257c4f4002d7f
     configs:
       - source: supa.env
         target: /usr/local/etc/supa/supa.env
