@@ -42,7 +42,7 @@ dependencies = [
   "pytz==2026.6",
   "psycopg[binary]==3.3.10",
   "mcp[cli]==2.3.0",
-  "pyyaml==6.0.4",
+  "pyyaml==6.0.5",
   "ncclient==0.7.2",
   "xmltodict==1.1.1",
 ]
