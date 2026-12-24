@@ -87,7 +87,7 @@ Issues = "https://github.com/workfloworchestrator/SuPA/issues"
 dev = [
     "bandit==1.9.4",
     "grpc-stubs==1.53.0.6",
-    "mypy==2.4.1",
+    "mypy==2.5.0",
     "pre-commit==4.7.0",
     "protobuf==7.37.0",
     "pytest==9.2.0",
@@ -96,7 +96,7 @@ dev = [
     "pytest-xdist==3.9.0",
     "ruff==0.17.7",
     "types-paramiko==5.1.0.20261125",
-    "types-pytz==2026.6.0.20261206",
+    "types-pytz==2026.6.0.20261216",
     "types-pyyaml>=6.0.12.20260408",
     "types-requests==2.33.0.20261030",
     "types-setuptools==84.2.0.20261204",
