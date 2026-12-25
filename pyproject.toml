@@ -96,11 +96,11 @@ dev = [
     "pytest-xdist==3.9.0",
     "ruff==0.17.7",
     "types-paramiko==5.1.0.20261125",
-    "types-pytz==2026.6.0.20261216",
+    "types-pytz==2026.6.0.20261217",
     "types-pyyaml>=6.0.12.20260408",
     "types-requests==2.33.0.20261030",
     "types-setuptools==84.2.0.20261204",
-    "types-tabulate==0.10.0.20261206",
+    "types-tabulate==0.10.0.20261217",
     "tzdata==2026.6",
 ]
 doc = [
