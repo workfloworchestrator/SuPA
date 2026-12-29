@@ -28,7 +28,7 @@ dependencies = [
   "pydantic-settings==2.16.4",
   "python-statemachine==3.2.2",
   "sqlalchemy==2.1.10",
-  "apscheduler==3.11.3",
+  "apscheduler==3.11.4",
   "tabulate==0.10.0",
   "more-itertools==11.2.1",
   "protobuf==7.37.1",
@@ -105,7 +105,7 @@ dev = [
 ]
 doc = [
     "sphinx==9.2.0",
-    "sphinx-click==6.2.0",
+    "sphinx-click==6.3.0",
     "sphinx-rtd-theme==3.1.1",
 ]
 
