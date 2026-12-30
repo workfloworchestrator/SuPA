@@ -777,14 +777,14 @@ class Backend(BaseBackend):
         try:
             circuit = self._get_lookup()[(src_port_id, src_vlan, dst_port_id, dst_vlan)]
         except KeyError:
-            self.log.warning(
-                "No such circuit exists",
+            self.log.info(
+                "No such circuit exists, nothing to deactivate",
                 src_port_id=src_port_id,
                 dst_port_id=dst_port_id,
                 src_vlan=src_vlan,
                 dst_vlan=dst_vlan,
             )
-            raise NsiException(GenericRmError, "No such circuit exists") from None
+            return
 
         # Disable flow points
         for fp in circuit["flow_points"]:
@@ -804,6 +804,34 @@ class Backend(BaseBackend):
             dst_vlan=dst_vlan,
             circuit_id=circuit_id,
         )
+
+    def health_check(
+        self,
+        connection_id: UUID,
+        bandwidth: int,
+        src_port_id: str,
+        src_vlan: int,
+        dst_port_id: str,
+        dst_vlan: int,
+        circuit_id: str,
+    ) -> bool:
+        """Report unhealthy only when the device answers and the circuit is definitely missing."""
+        with bound_contextvars(primitive="health_check"):
+            try:
+                circuits = self._get_lookup()
+            except Exception as exc:
+                self.log.warning("Could not read device during health check; assuming healthy", reason=str(exc))
+                return True
+            healthy = (src_port_id, src_vlan, dst_port_id, dst_vlan) in circuits
+            if not healthy:
+                self.log.warning(
+                    "Circuit not found during health check",
+                    src_port_id=src_port_id,
+                    src_vlan=src_vlan,
+                    dst_port_id=dst_port_id,
+                    dst_vlan=dst_vlan,
+                )
+            return healthy
 
     def terminate(
         self,
