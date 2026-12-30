@@ -144,9 +144,10 @@ def update_document(session: scoped_session, doc_type: str, document_id: str, bu
 
 
 def serve_document(doc_type: str) -> bytes:
-    """Return a stored document for a cherrypy handler, with ``Last-Modified`` and ``304`` for a client with a copy.
+    """Return a stored document for a cherrypy handler, with ``Last-Modified``, ``ETag`` and ``304``.
 
-    The answer is ``503`` with ``Retry-After`` when the refresh job has not stored the document yet.
+    ``If-None-Match`` is checked first, then ``If-Modified-Since``. The answer is ``503`` with
+    ``Retry-After`` when the refresh job has not stored the document yet.
     """
     from supa.db.session import db_session
 
@@ -160,7 +161,15 @@ def serve_document(doc_type: str) -> bytes:
     version, content = stored
 
     cherrypy.response.headers["Last-Modified"] = format_datetime(version, usegmt=True)
-    if since := cherrypy.request.headers.get("If-Modified-Since"):
+    etag = f'"{sha256(content).hexdigest()}"'
+    cherrypy.response.headers["ETag"] = etag
+    if none_match := cherrypy.request.headers.get("If-None-Match"):
+        tags = [tag.strip() for tag in none_match.split(",")]
+        normalized = {tag.removeprefix("W/") for tag in tags}
+        if "*" in tags or etag in normalized:
+            cherrypy.response.status = 304
+            return b""
+    elif since := cherrypy.request.headers.get("If-Modified-Since"):
         try:
             if parsedate_to_datetime(since) >= version:
                 cherrypy.response.status = 304
