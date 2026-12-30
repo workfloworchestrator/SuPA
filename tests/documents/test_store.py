@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
+from hashlib import sha256
 from typing import Callable
 from unittest.mock import patch
 
@@ -111,7 +112,7 @@ def test_update_document_reissues_after_the_interval(topology_state: None) -> No
 
 
 class ServeDocumentTest(helper.CPWebCase):
-    """Serve the stored document with ``Last-Modified``, ``304`` and ``503``."""
+    """Serve the stored document with ``Last-Modified``, ``ETag``, ``304`` and ``503``."""
 
     helper.CPWebCase.interactive = False
     version = datetime(2024, 5, 1, 13, 54, 22, tzinfo=timezone.utc)
@@ -142,6 +143,30 @@ class ServeDocumentTest(helper.CPWebCase):
         self.assertStatus("200 OK")
         self.assertBody("<document/>")
         self.assertHeader("Last-Modified", format_datetime(self.version, usegmt=True))
+
+    def test_document_has_etag(self) -> None:
+        """The document is served with an ETag derived from its content."""
+        self.getPage("/topology/")
+
+        self.assertStatus("200 OK")
+        self.assertHeader("ETag", f'"{sha256(b"<document/>").hexdigest()}"')
+
+    def test_matching_if_none_match_gets_304(self) -> None:
+        """A matching ETag, weak ETag, or wildcard gets ``304`` and no body."""
+        etag = f'"{sha256(b"<document/>").hexdigest()}"'
+        for tag in (etag, f"W/{etag}", "*", f'"other", {etag}'):
+            with self.subTest(tag=tag):
+                self.getPage("/topology/", headers=[("If-None-Match", tag)])
+
+                self.assertStatus(304)
+                assert self.body == b""
+
+    def test_non_matching_if_none_match_gets_the_document(self) -> None:
+        """A different ETag still receives the document."""
+        self.getPage("/topology/", headers=[("If-None-Match", '"other"')])
+
+        self.assertStatus("200 OK")
+        self.assertBody("<document/>")
 
     def test_client_with_a_current_copy_gets_304(self) -> None:
         """A client whose copy is as new as the stored version, or newer, gets ``304`` and no body."""
