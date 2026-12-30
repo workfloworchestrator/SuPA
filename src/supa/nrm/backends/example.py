@@ -17,8 +17,13 @@
 # from typing import List
 # from uuid import UUID
 
+from typing import Optional
+from uuid import UUID
+
 from pydantic_settings import BaseSettings
 
+from supa.connection.error import GenericRmError
+from supa.job.shared import NsiException
 from supa.nrm.backend import BaseBackend
 
 # from supa.nrm.backend import STP
@@ -42,6 +47,20 @@ class Backend(BaseBackend):
 
     Only implement the calls that are needed to interface with the NRM.
     """
+
+    def modify(
+        self,
+        connection_id: UUID,
+        bandwidth: int,
+        src_port_id: str,
+        src_vlan: int,
+        dst_port_id: str,
+        dst_vlan: int,
+        circuit_id: str,
+    ) -> Optional[str]:
+        """Reject bandwidth modification until the backend can apply it in the NRM."""
+        raise NsiException(GenericRmError, "Bandwidth modification is not supported by the example backend")
+
 
     # def reserve(
     #     self,

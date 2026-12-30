@@ -23,7 +23,9 @@ from structlog.contextvars import bound_contextvars
 
 from supa import settings
 from supa.db.model import Connection
+from supa.connection.error import GenericRmError
 from supa.db.session import db_session
+from supa.job.shared import NsiException
 from supa.nrm.backend import STP, BaseBackend
 from supa.util.find import find_file
 
@@ -192,6 +194,19 @@ class Backend(BaseBackend):
             circuit_id = self._get_next_circuit_id()
             self.log.info("Provisioning circuit_id", circuit_id=circuit_id)
             return circuit_id
+
+    def modify(
+        self,
+        connection_id: UUID,
+        bandwidth: int,
+        src_port_id: str,
+        src_vlan: int,
+        dst_port_id: str,
+        dst_vlan: int,
+        circuit_id: str,
+    ) -> Optional[str]:
+        """Reject bandwidth modification until the backend can apply it in the NRM."""
+        raise NsiException(GenericRmError, "Bandwidth modification is not supported by the nso backend")
 
     def activate(
         self,

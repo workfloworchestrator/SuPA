@@ -593,6 +593,19 @@ class Backend(BaseBackend):
         stps = map(self._stp_or_none, self._get_stp_subscriptions())
         return [stp for stp in stps if stp is not None]
 
+    def modify(
+        self,
+        connection_id: UUID,
+        bandwidth: int,
+        src_port_id: str,
+        src_vlan: int,
+        dst_port_id: str,
+        dst_vlan: int,
+        circuit_id: str,
+    ) -> Optional[str]:
+        """Reject bandwidth modification until the backend can apply it in the NRM."""
+        raise NsiException(GenericRmError, "Bandwidth modification is not supported by the wfo backend")
+
     def activate(
         self,
         connection_id: UUID,
