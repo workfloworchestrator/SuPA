@@ -11,6 +11,7 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
+import threading
 from typing import Any, List, Optional
 from uuid import UUID
 
@@ -23,7 +24,9 @@ from structlog.contextvars import bound_contextvars
 
 from supa import settings
 from supa.db.model import Connection
+from supa.connection.error import GenericRmError
 from supa.db.session import db_session
+from supa.job.shared import NsiException
 from supa.nrm.backend import STP, BaseBackend
 from supa.util.find import find_file
 
@@ -49,6 +52,7 @@ class Backend(BaseBackend):
     """NSO backend interface."""
 
     nso: NSOClient
+    _circuit_id_lock = threading.Lock()
 
     def __init__(self) -> None:
         """Load properties from 'nso.env'."""
@@ -73,6 +77,14 @@ class Backend(BaseBackend):
                 pool=10.0,
             ),
         )
+
+    def _call(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        """Call NSO, logging failures and converting them to NsiException."""
+        try:
+            return getattr(self.nso, method)(*args, **kwargs)
+        except Exception as exc:
+            self.log.error("NSO request failed", method=method, reason=str(exc))
+            raise NsiException(GenericRmError, f"NSO {method} failed: {exc}") from exc
 
     def _service_create(
         self,
@@ -105,31 +117,30 @@ class Backend(BaseBackend):
             ]
         }
 
-        self.nso.post(
+        self._call(
+            "post",
             path="/tailf-ncs:services/",
             payload=payload,
         )
 
     def _get_next_circuit_id(self) -> str:
         self.log.info("Get next circuit_id from SuPA DB")
-
-        with db_session() as session:
-            ids = (
-                session.execute(select(Connection.circuit_id).filter(Connection.circuit_id.isnot(None))).scalars().all()
-            )
-
-        if ids:
-            ids.sort(key=lambda x: int(x.split("_")[-1]))  # type: ignore[attr-defined]
-            last_id = ids[-1]
-            next_id = int(last_id.split("_")[-1]) + 1  # type: ignore[union-attr]
-            return f"{self.backend_settings.nso_circuit_id_prefix}{next_id}"
-        else:
-            return f"{self.backend_settings.nso_circuit_id_prefix}{self.backend_settings.nso_circuit_id_start}"
+        prefix = self.backend_settings.nso_circuit_id_prefix
+        with self._circuit_id_lock:
+            with db_session() as session:
+                ids = (
+                    session.execute(select(Connection.circuit_id).filter(Connection.circuit_id.isnot(None)))
+                    .scalars()
+                    .all()
+                )
+            numbers = [int(x[len(prefix) :]) for x in ids if x.startswith(prefix) and x[len(prefix) :].isdigit()]
+            next_id = max(numbers, default=self.backend_settings.nso_circuit_id_start - 1) + 1
+            return f"{prefix}{next_id}"
 
     def _service_delete(self, circuit_id: str) -> None:
         self.log.info("Delete service in NSO")
 
-        self.nso.delete(path=f"/tailf-ncs:services/nsi-circuit:nsi-circuit={circuit_id}")
+        self._call("delete", path=f"/tailf-ncs:services/nsi-circuit:nsi-circuit={circuit_id}")
 
     def _get_topology(self) -> List[STP]:
         self.log.info("Get topology from NSO")
@@ -137,7 +148,7 @@ class Backend(BaseBackend):
 
         payload: YangData = {"input": {"name": settings.topology}}
 
-        nso_stp = self.nso.post(path="/common:workflow/nsi-circuit:get-nsi-stp", payload=payload)
+        nso_stp = self._call("post", path="/common:workflow/nsi-circuit:get-nsi-stp", payload=payload)
         self.log.debug("NSO STPs", nso_stp=nso_stp)
 
         if nso_stp is None:
@@ -251,6 +262,27 @@ class Backend(BaseBackend):
             )
             self._service_delete(circuit_id)
             return None
+
+    def health_check(
+        self,
+        connection_id: UUID,
+        bandwidth: int,
+        src_port_id: str,
+        src_vlan: int,
+        dst_port_id: str,
+        dst_vlan: int,
+        circuit_id: str,
+    ) -> bool:
+        """Check that the service still exists in NSO; read failures do not mark it unhealthy."""
+        with bound_contextvars(primitive="health_check"):
+            try:
+                service = self._call("get", path=f"/tailf-ncs:services/nsi-circuit:nsi-circuit={circuit_id}")
+            except NsiException:
+                return True
+            if service is None:
+                self.log.warning("Service not found in NSO during health check", circuit_id=circuit_id)
+                return False
+            return True
 
     def topology(self) -> List[STP]:
         """Get exposed topology from NRM."""
