@@ -65,6 +65,13 @@ class ActivateJob(Job):
         circuit_id = None
         with db_session() as session:
             connection = session.query(Connection).filter(Connection.connection_id == self.connection_id).one()
+            reservation = session.query(Reservation).filter(Reservation.connection_id == self.connection_id).one()
+            if reservation.lifecycle_state != LifecycleStateMachine.Created.value:
+                self.log.info(
+                    "Skipping activation for non-created reservation",
+                    lifecycle_state=reservation.lifecycle_state,
+                )
+                return
             backend_args = connection_to_dict(connection)
         try:
             circuit_id = backend.activate(**backend_args)
@@ -85,6 +92,19 @@ class ActivateJob(Job):
             reservation = session.query(Reservation).filter(Reservation.connection_id == self.connection_id).one()
             connection = session.query(Connection).filter(Connection.connection_id == self.connection_id).one()
             dpsm = DataPlaneStateMachine(reservation, state_field="data_plane_state")
+            if not nsi_exception and reservation.lifecycle_state != LifecycleStateMachine.Created.value:
+                self.log.info(
+                    "Reservation no longer Created during activation; removing circuit",
+                    lifecycle_state=reservation.lifecycle_state,
+                )
+                if circuit_id:
+                    connection.circuit_id = circuit_id
+                try:
+                    backend.deactivate(**connection_to_dict(connection))
+                except Exception as exc:
+                    self.log.exception("Failed to remove circuit after terminate", reason=str(exc))
+                dpsm.activate_failed()
+                return
             if nsi_exception:  # activate on backend failed
                 self.log.info("Data plane activation failed", reason=str(nsi_exception))
                 dpsm.activate_failed()

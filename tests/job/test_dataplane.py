@@ -38,6 +38,29 @@ def test_activate_job_no_end_date(
     assert "Schedule auto end" not in caplog.text
 
 
+
+def test_activate_job_skips_terminated_reservation(
+    connection_id: UUID,
+    connection: None,
+    activating: None,
+    terminated: None,
+    get_stub: None,
+    monkeypatch: Any,
+) -> None:
+    """Test ActivateJob does not call the backend for a reservation that is already terminated."""
+    from supa.nrm.backend import BaseBackend
+
+    calls: list[Any] = []
+
+    def mocked_activate(self: BaseBackend, **kwargs: Any) -> None:
+        calls.append(kwargs)
+
+    monkeypatch.setattr(BaseBackend, "activate", mocked_activate)
+    ActivateJob(connection_id).__call__()
+    assert calls == []
+    assert state_machine.is_terminated(connection_id)
+    assert state_machine.is_activating(connection_id)
+
 def test_activate_job_recover(connection_id: UUID, activating: None, get_stub: None, caplog: Any) -> None:
     """Test ActivateJob to recover reservations in state Created and Activating and are not passed end time."""
     activate_job = ActivateJob(connection_id)
