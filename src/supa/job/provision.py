@@ -303,11 +303,11 @@ class ReleaseJob(Job):
         else:  # release successful
             if previous_data_plane_state == DataPlaneStateMachine.AutoStart.value:
                 self.log.info("Cancel auto start")
-                scheduler.remove_job(job_id=AutoStartJob(self.connection_id).job_id)
+                cancel_job(AutoStartJob(self.connection_id).job_id)
             else:  # previous data plane state is either AutoEnd or Activated
                 if previous_data_plane_state == DataPlaneStateMachine.AutoEnd.value:
                     self.log.info("Cancel auto end")
-                    scheduler.remove_job(job_id=AutoEndJob(self.connection_id).job_id)
+                    cancel_job(AutoEndJob(self.connection_id).job_id)
                 self.log.info("Schedule deactivate", job="DeactivateJob")
                 scheduler.add_job(job := DeactivateJob(self.connection_id), trigger=job.trigger(), id=job.job_id)
             self.log.debug("Sending message", method="ReleaseConfirmed", message=confirmed_request)
