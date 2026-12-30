@@ -310,11 +310,18 @@ def test_terminate() -> None:
 
 
 def test_deactivate_circuit_not_on_device() -> None:
-    """``deactivate`` raises when the circuit is not on the device."""
+    """``deactivate`` succeeds without touching the device when the circuit is already gone."""
     backend = make_backend()
-    with pytest.raises(NsiException, match="No such circuit exists"):
-        backend.deactivate(**connection_args(src_vlan=2000, dst_vlan=2000))
+    backend.deactivate(**connection_args(src_vlan=2000, dst_vlan=2000))
     backend._manager.edit_config.assert_not_called()
+    backend._manager.commit.assert_not_called()
+
+
+def test_health_check_reports_existing_and_missing_circuits() -> None:
+    """Health check is healthy for a present circuit and unhealthy only when the device says it is missing."""
+    backend = make_backend()
+    assert backend.health_check(**connection_args()) is True
+    assert backend.health_check(**connection_args(src_vlan=2000, dst_vlan=2000)) is False
 
 
 def test_terminate_circuit_not_on_device() -> None:
