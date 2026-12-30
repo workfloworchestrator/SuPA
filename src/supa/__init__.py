@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Literal, Union
 from urllib.parse import urlparse
 
+import grpc
 import pytz
 import structlog
 from apscheduler.events import EVENT_JOB_ERROR, JobExecutionEvent
@@ -466,11 +467,20 @@ eg. after command line processing.
 
 def _job_error_event_listener(event: JobExecutionEvent) -> None:
     """Catch job execution errors and log warning."""
-    try:
-        job, connection_id = event.job_id.split("=")
-        logger.warning(event.exception.details(), job=job, connection_id=connection_id)
-    except ValueError:
-        logger.error(event.exception.details())
+    job, _, connection_id = event.job_id.partition("=")
+    match event.exception:
+        case grpc.RpcError():
+            message = event.exception.details()
+            if connection_id:
+                logger.warning(message, job=job, connection_id=connection_id)
+            else:
+                logger.error(message, job=job)
+        case _:
+            message = f"{type(event.exception).__name__}: {event.exception}"
+            if connection_id:
+                logger.warning(message, job=job, connection_id=connection_id, traceback=event.traceback)
+            else:
+                logger.error(message, job=job, traceback=event.traceback)
 
 
 def init_app(with_scheduler: bool = True) -> None:
