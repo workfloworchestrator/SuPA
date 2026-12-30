@@ -102,6 +102,20 @@ def test_terminate_job_retry_after_failure_terminates(
     assert result_types(connection_id) == ["TerminateConfirmed"]
 
 
+def test_terminate_job_when_auto_end_job_already_ran(
+    connection_id: UUID,
+    connection: None,
+    terminating: None,
+    auto_end: None,
+    scheduler: MagicMock,
+    get_stub: None,
+) -> None:
+    """Test TerminateJob still completes when the AutoEndJob was just dispatched and already left the store."""
+    scheduler.remove_job.side_effect = JobLookupError(AutoEndJob(connection_id).job_id)
+    TerminateJob(connection_id).__call__()
+    assert state_machine.is_terminated(connection_id)
+
+
 def test_terminate_job_recover(connection_id: UUID, terminating: None, get_stub: None, caplog: Any) -> None:
     """Test TerminateJob to recover reservations in state Terminating."""
     terminate_job = TerminateJob(connection_id)

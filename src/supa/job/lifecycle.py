@@ -12,13 +12,11 @@
 #  limitations under the License.
 from __future__ import annotations
 
-from contextlib import suppress
 from datetime import timedelta
 from typing import List, Type
 from uuid import UUID
 
 import structlog
-from apscheduler.jobstores.base import JobLookupError
 from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 from more_itertools import flatten
@@ -31,7 +29,7 @@ from supa.connection.error import GenericInternalError, GenericServiceError, Var
 from supa.connection.fsm import DataPlaneStateMachine, LifecycleStateMachine
 from supa.db.model import Connection, Reservation, connection_to_dict
 from supa.job.dataplane import AutoEndJob, AutoStartJob, DeactivateJob
-from supa.job.shared import Job, NsiException, register_notification, register_result
+from supa.job.shared import Job, NsiException, cancel_job, register_notification, register_result
 from supa.util.converter import to_error_request, to_forced_end_event, to_generic_confirmed_request, to_header
 from supa.util.timestamp import current_timestamp
 from supa.util.type import NotificationType, ResultType
@@ -114,11 +112,11 @@ class TerminateJob(Job):
                 else:
                     if previous_data_plane_state == DataPlaneStateMachine.AutoStart.value:
                         self.log.info("Cancel auto start")
-                        scheduler.remove_job(job_id=AutoStartJob(self.connection_id).job_id)
+                        cancel_job(AutoStartJob(self.connection_id).job_id)
                     else:  # previous data plane state is either AutoEnd or Activated
                         if previous_data_plane_state == DataPlaneStateMachine.AutoEnd.value:
                             self.log.info("Cancel auto end")
-                            scheduler.remove_job(job_id=AutoEndJob(self.connection_id).job_id)
+                            cancel_job(AutoEndJob(self.connection_id).job_id)
                 confirmed_request = to_generic_confirmed_request(reservation)
                 lsm.terminate_confirmed()
                 if circuit_id:
@@ -261,9 +259,8 @@ class HealthCheckJob(Job):
             if reservation.data_plane_state == DataPlaneStateMachine.AutoEnd.value:
                 from supa import scheduler
 
-                with suppress(JobLookupError):  # gone when the job just ran, AutoEndJob then skips the connection
-                    scheduler.remove_job(job_id=AutoEndJob(connection_id).job_id)
-                    self.log.info("Cancel auto end", connection_id=str(connection_id))
+                cancel_job(AutoEndJob(connection_id).job_id)
+                self.log.info("Cancel auto end", connection_id=str(connection_id))
             lsm.forced_end_notification()
             dpsm.unhealthy()
             event = to_forced_end_event(

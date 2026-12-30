@@ -59,7 +59,7 @@ from supa.db.model import (
 from supa.db.utils import group_concat
 from supa.grpc_nsi.connection_requester_pb2 import ReserveConfirmedRequest, ReserveTimeoutRequest
 from supa.job.dataplane import AutoEndJob, AutoStartJob
-from supa.job.shared import Job, NsiException, register_notification, register_result
+from supa.job.shared import Job, NsiException, cancel_job, register_notification, register_result
 from supa.util.bandwidth import format_bandwidth
 from supa.util.converter import (
     to_confirm_criteria,
@@ -412,7 +412,7 @@ class ReserveJob(Job):
                 rsm.reserve_failed()
                 failed_request = to_generic_failed_request(reservation, nsi_exception)
                 self.log.info("Cancel reserve timeout")
-                scheduler.remove_job(job_id=ReserveTimeoutJob(self.connection_id).job_id)
+                cancel_job(ReserveTimeoutJob(self.connection_id).job_id)
             else:  # reserve successful
                 rsm.reserve_confirmed()
                 confirmed_request = _to_reserve_confirmed_request(reservation)
@@ -569,7 +569,7 @@ class ReserveCommitJob(Job):
                         self.log.info(
                             "Reschedule auto start", job="AutoStartJob", start_time=new_start_time.isoformat()
                         )
-                        scheduler.remove_job(job_id=AutoStartJob(self.connection_id).job_id)
+                        cancel_job(AutoStartJob(self.connection_id).job_id)
                         scheduler.add_job(
                             job := AutoStartJob(self.connection_id),
                             trigger=DateTrigger(run_date=new_start_time),
@@ -585,7 +585,7 @@ class ReserveCommitJob(Job):
                         if DataPlaneStateMachine.AutoEnd in dpsm.configuration:
                             dpsm.cancel_auto_end_request()
                             self.log.info("Cancel previous auto end")
-                            scheduler.remove_job(job_id=AutoEndJob(self.connection_id).job_id)
+                            cancel_job(AutoEndJob(self.connection_id).job_id)
                         if DataPlaneStateMachine.Activated in dpsm.configuration and new_end_time != NO_END_DATE:
                             dpsm.auto_end_request()
                             self.log.info("Schedule new auto end", job="AutoEndJob", end_time=new_end_time.isoformat())

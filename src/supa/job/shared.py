@@ -35,6 +35,18 @@ from supa.util.timestamp import current_timestamp
 from supa.util.type import NotificationType, ResultType
 
 
+def cancel_job(job_id: str) -> None:
+    """Remove a scheduled job, ignoring the case where it already ran."""
+    from contextlib import suppress
+
+    from apscheduler.jobstores.base import JobLookupError
+
+    from supa import scheduler
+
+    with suppress(JobLookupError):
+        scheduler.remove_job(job_id=job_id)
+
+
 class Job(metaclass=ABCMeta):
     """Capture SuPA's asynchronous work.
 
